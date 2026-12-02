@@ -13,7 +13,7 @@ import (
 	abcrypto "github.com/unicitynetwork/bft-go-base/crypto"
 
 	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
 	"github.com/unicitynetwork/bft-go-base/types"
 
 	"github.com/unicitynetwork/aggregator-go/pkg/api"

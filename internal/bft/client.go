@@ -11,7 +11,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial"
 	"github.com/unicitynetwork/aggregator-go/internal/utb"
-	"github.com/unicitynetwork/bft-core/gettrustbase"
+	"github.com/unicitynetwork/bft-core/core/trustbase/query"
 	"math/big"
 	"os"
 	"slices"
@@ -20,10 +20,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/unicitynetwork/bft-core/network"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
-	"github.com/unicitynetwork/bft-core/network/protocol/handshake"
-	"github.com/unicitynetwork/bft-core/shardnode"
+	"github.com/unicitynetwork/bft-core/core/network"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/handshake"
+	"github.com/unicitynetwork/bft-core/core/shardnode"
 	cryptobft "github.com/unicitynetwork/bft-go-base/crypto"
 	"github.com/unicitynetwork/bft-go-base/types"
 

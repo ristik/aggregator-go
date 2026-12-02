@@ -12,8 +12,8 @@ import (
 	tnoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
-	"github.com/unicitynetwork/bft-core/network"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
 	"github.com/unicitynetwork/bft-go-base/types"
 )
 

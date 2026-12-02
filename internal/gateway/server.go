@@ -11,7 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"github.com/unicitynetwork/bft-core/gettrustbase"
+	"github.com/unicitynetwork/bft-core/core/trustbase/query"
 	"github.com/unicitynetwork/bft-go-base/types"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"

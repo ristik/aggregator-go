@@ -272,6 +272,5 @@ require (
 	rsc.io/tmplfunc v0.0.3 // indirect
 )
 
-// Pin: ristik/bft-core integration/enshrined-evm at the merge of bft-core#1001 (53be38da: gettrustbase uses bft-go-base's response and bundle code). bft-go-base is
-// the upstream module, unreplaced, at the merged dbf94198 (#20).
-replace github.com/unicitynetwork/bft-core => github.com/ristik/bft-core v1.1.1-0.20261109164040-53be38dab1f2
+// Pin: ristik/bft-core integration/enshrined-evm at the merge of bft-core#1422 (99751e801), which contains the relocated core packages.
+replace github.com/unicitynetwork/bft-core => github.com/ristik/bft-core v1.1.1-0.20261202061211-99751e801046

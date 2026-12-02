@@ -10,7 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	cmdbft "github.com/unicitynetwork/bft-core/cli/ubft/cmd"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
 	abcrypto "github.com/unicitynetwork/bft-go-base/crypto"
 	"github.com/unicitynetwork/bft-go-base/types"
 

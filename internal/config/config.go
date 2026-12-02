@@ -11,7 +11,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	cmdbft "github.com/unicitynetwork/bft-core/cli/ubft/cmd"
 
-	"github.com/unicitynetwork/bft-core/network"
+	"github.com/unicitynetwork/bft-core/core/network"
 	"github.com/unicitynetwork/bft-go-base/types"
 	"github.com/unicitynetwork/bft-go-base/util"
 

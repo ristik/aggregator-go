@@ -11,8 +11,8 @@ import (
 	cryptolibp2p "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
-	"github.com/unicitynetwork/bft-core/gettrustbase"
-	"github.com/unicitynetwork/bft-core/network"
+	"github.com/unicitynetwork/bft-core/core/network"
+	"github.com/unicitynetwork/bft-core/core/trustbase/query"
 
 	"github.com/unicitynetwork/aggregator-go/internal/trustbase/utb"
 	"github.com/unicitynetwork/aggregator-go/internal/trustbase/utb/utbtest"
