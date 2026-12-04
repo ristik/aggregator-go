@@ -334,7 +334,7 @@ func (s *ProofPublicationSuite) Test5_EmptyDurableRecoveryPublishes() {
 	f := prooftest.New(t, 2, 15, root, 95)
 	uc, err := types.Cbor.Marshal(f.UC)
 	require.NoError(t, err)
-	block := models.NewBlock(api.NewBigInt(big.NewInt(15)), "unicity", 0, "1.0", "mainnet", root, api.HexBytes{}, api.NewHexBytes(uc), 1755000000)
+	block := models.NewBlock(api.NewBigInt(big.NewInt(915)), "unicity", 0, "1.0", "mainnet", root, api.HexBytes{}, api.NewHexBytes(uc), 1755000000)
 	block.Status = models.FinalityStatusProposed
 	block.ProposalID = "pp5-empty"
 	require.NoError(t, s.storage.BlockStorage().Store(ctx, block))
@@ -348,5 +348,5 @@ func (s *ProofPublicationSuite) Test5_EmptyDurableRecoveryPublishes() {
 	defer l.Release()
 	require.Equal(t, []byte(root), l.Root())
 	require.Equal(t, uc, []byte(l.UC()))
-	require.EqualValues(t, 15, l.Block().Number.Uint64())
+	require.EqualValues(t, 915, l.Block().Number.Uint64())
 }
