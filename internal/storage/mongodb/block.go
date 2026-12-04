@@ -397,7 +397,16 @@ func (bs *BlockStorage) SetFinalizingWithCertificate(ctx context.Context, block 
 	if block == nil {
 		return errors.New("block is nil")
 	}
-	filter := bson.M{"index": bigIntToDecimal128(block.Index), "status": bson.M{"$ne": models.FinalityStatusAbandoned}}
+	filter := bson.M{
+		"index":      bigIntToDecimal128(block.Index),
+		"rootHash":   block.RootHash.String(),
+		"proposalId": block.ProposalID,
+		"finalized":  false,
+		"status":     bson.M{"$ne": models.FinalityStatusAbandoned},
+	}
+	if block.ProposalID == "" {
+		filter["proposalId"] = bson.M{"$in": bson.A{"", nil}}
+	}
 	update := certificateUpdate(block, bson.M{
 		"finalized": false,
 		"status":    models.FinalityStatusFinalizing,
@@ -407,8 +416,19 @@ func (bs *BlockStorage) SetFinalizingWithCertificate(ctx context.Context, block 
 	if err != nil {
 		return fmt.Errorf("failed to set block as finalizing with certificate: %w", err)
 	}
-	if result.MatchedCount == 0 {
-		return fmt.Errorf("block %s missing or abandoned", block.Index.String())
+	if result.MatchedCount != 0 {
+		return nil
+	}
+
+	// Another writer may have finalized this proposal since the caller read
+	// it. Preserve its certificate, view and finalized record visibility.
+	filter["finalized"] = true
+	err = bs.collection.FindOne(ctx, filter, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return fmt.Errorf("block %s missing, abandoned or does not match the proposal", block.Index.String())
+	}
+	if err != nil {
+		return fmt.Errorf("failed to check whether block %s is already finalized: %w", block.Index.String(), err)
 	}
 	return nil
 }

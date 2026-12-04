@@ -190,25 +190,32 @@ func (cs *CommitmentStorage) MarkProcessed(ctx context.Context, entries []interf
 
 // Discard removes the exact queue rows, so a stale delivery cannot delete a
 // replacement request for the same state.
-func (cs *CommitmentStorage) Discard(ctx context.Context, requests []*models.CertificationRequest) error {
-	matches := make(bson.A, 0, len(requests))
+func (cs *CommitmentStorage) Discard(ctx context.Context, requests []*models.CertificationRequest) ([]*models.CertificationRequest, error) {
+	retired := make([]*models.CertificationRequest, 0, len(requests))
 	for _, request := range requests {
 		if request.ID.IsZero() {
 			continue
 		}
-		// A stale delivery can also predate recovery of this same row, which
-		// may have renewed its service-assigned deadline.
+		// A stale delivery can predate recovery of this same row, which may
+		// have renewed its service-assigned deadline.
 		deadline := any(request.EffectiveTimeout)
 		if request.EffectiveTimeout == 0 {
 			deadline = bson.M{"$in": bson.A{0, nil}}
 		}
-		matches = append(matches, bson.M{"_id": request.ID, "effectiveTimeout": deadline})
+		filter := bson.M{
+			"_id": request.ID, "effectiveTimeout": deadline,
+			"processedAt": bson.M{"$exists": false},
+		}
+		err := cs.collection.FindOneAndDelete(ctx, filter, options.FindOneAndDelete().SetProjection(bson.M{"_id": 1})).Err()
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			continue
+		}
+		if err != nil {
+			return retired, fmt.Errorf("failed to discard commitment: %w", err)
+		}
+		retired = append(retired, request)
 	}
-	if len(matches) == 0 {
-		return nil
-	}
-	_, err := cs.collection.DeleteMany(ctx, bson.M{"$or": matches, "processedAt": bson.M{"$exists": false}})
-	return err
+	return retired, nil
 }
 
 // Delete removes processed commitments

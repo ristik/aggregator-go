@@ -131,6 +131,7 @@ func (rm *RoundManager) resolveDroppedCommitments(ctx context.Context, drops []c
 		return
 	}
 	var terminal []*models.CertificationRequest
+	var expirations map[*models.CertificationRequest]bool
 	var conflicts []interfaces.CertificationRequestAck
 	var stateIDs []string
 	seen := make(map[string]bool)
@@ -147,12 +148,13 @@ func (rm *RoundManager) resolveDroppedCommitments(ctx context.Context, drops []c
 			continue
 		}
 		if drop.terminal() {
-			if drop.expired {
-				rm.statusTracker.MarkExpired(request.StateID)
-			} else {
-				rm.statusTracker.ClearPending(request.StateID)
-			}
 			terminal = append(terminal, request)
+			if drop.expired {
+				if expirations == nil {
+					expirations = make(map[*models.CertificationRequest]bool)
+				}
+				expirations[request] = true
+			}
 			continue
 		}
 		conflicts = append(conflicts, interfaces.CertificationRequestAck{StateID: request.StateID, StreamID: request.StreamID})
@@ -163,16 +165,21 @@ func (rm *RoundManager) resolveDroppedCommitments(ctx context.Context, drops []c
 	}
 	rm.proofCacheMu.Unlock()
 
-	if rm.commitmentQueue == nil {
-		return
-	}
 	if len(terminal) > 0 {
-		if err := rm.commitmentQueue.Discard(ctx, terminal); err != nil {
-			rm.logger.WithContext(ctx).Warn("Failed to discard terminal commitments", "error", err.Error())
-			rm.signalRedisPendingSweepReset()
+		retired := terminal
+		if rm.commitmentQueue != nil {
+			var err error
+			retired, err = rm.commitmentQueue.Discard(ctx, terminal)
+			if err != nil {
+				rm.logger.WithContext(ctx).Warn("Failed to discard terminal commitments", "error", err.Error())
+				rm.signalRedisPendingSweepReset()
+			}
+		}
+		for _, request := range retired {
+			rm.statusTracker.ResolveDiscard(request.StateID, commitmentDeadline(request), expirations[request])
 		}
 	}
-	if len(conflicts) == 0 {
+	if len(conflicts) == 0 || rm.commitmentQueue == nil {
 		return
 	}
 	finalized, err := rm.storage.AggregatorRecordStorage().GetExistingStateIDs(ctx, stateIDs)

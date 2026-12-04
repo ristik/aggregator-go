@@ -174,7 +174,9 @@ func TestMongoExactRetryReopensLegacyProcessedCommitment(t *testing.T) {
 	require.Len(t, pending, 1)
 	require.Equal(t, before.ID, pending[0].ID)
 	require.Equal(t, retry.EffectiveTimeout, pending[0].EffectiveTimeout)
-	require.NoError(t, queue.Discard(ctx, []*models.CertificationRequest{before}))
+	retired, err := queue.Discard(ctx, []*models.CertificationRequest{before})
+	require.NoError(t, err)
+	require.Empty(t, retired)
 
 	rm := newStatusRM(t)
 	rm.storage = storage
@@ -220,4 +222,82 @@ func TestMongoExactRetryReopensLegacyProcessedCommitment(t *testing.T) {
 	discarded, err := queue.GetByStateID(ctx, expired.StateID)
 	require.NoError(t, err)
 	require.Nil(t, discarded, "expiry retires the delivery without a processed acknowledgement")
+}
+
+func TestMongoLateFinalizingWriterPreservesFinalizedRecord(t *testing.T) {
+	ctx := t.Context()
+	storage := testutil.SetupTestStorage(t, config.Config{Database: config.DatabaseConfig{ConnectTimeout: 30 * time.Second}})
+	queue := storage.CommitmentQueue()
+	commitment := testutil.CreateTestCertificationRequest(t, "finalizing_race")
+	require.NoError(t, queue.Store(ctx, commitment))
+
+	rm := newStatusRM(t)
+	rm.storage = storage
+	rm.startStatusRound(t, 1, 1000)
+	_, err := rm.processMiniBatch(ctx, []*models.CertificationRequest{commitment})
+	require.NoError(t, err)
+	root, err := rm.currentRound.Snapshot.RootHashRaw(ctx)
+	require.NoError(t, err)
+	block := models.NewBlock(rm.currentRound.Number, "unicity", 0, "1.0", "test", root, nil, nil, 1000)
+	storeDurableProposalForCurrentRound(t, ctx, rm, block)
+
+	// The late writer already read the proposal when its competitor
+	// finalizes and acknowledges it.
+	late, err := getBlockAnyFinalization(ctx, storage, block.Index)
+	require.NoError(t, err)
+	require.False(t, late.Finalized)
+	late.UnicityCertificate = api.NewHexBytes([]byte("late"))
+	block.UnicityCertificate = api.NewHexBytes([]byte("winner"))
+	block.PartitionView = api.NewHexBytes([]byte("winner-view"))
+	require.NoError(t, setBlockFinalizedWithCertificate(ctx, storage, block))
+	require.NoError(t, queue.MarkProcessed(ctx, []interfaces.CertificationRequestAck{{StateID: commitment.StateID}}))
+
+	require.NoError(t, setBlockFinalizingWithCertificate(ctx, storage, late))
+	stored, err := storage.BlockStorage().GetByNumber(ctx, block.Index)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	require.Equal(t, models.FinalityStatusFinalized, stored.Status)
+	require.Equal(t, block.UnicityCertificate, stored.UnicityCertificate)
+	require.Equal(t, block.PartitionView, stored.PartitionView)
+	record, err := storage.AggregatorRecordStorage().GetByStateID(ctx, commitment.StateID)
+	require.NoError(t, err)
+	require.NotNil(t, record)
+
+	late.ProposalID = "another-proposal"
+	require.ErrorContains(t, setBlockFinalizingWithCertificate(ctx, storage, late), "does not match")
+}
+
+func TestMongoStaleDropKeepsRenewedRequestPending(t *testing.T) {
+	ctx := t.Context()
+	storage := testutil.SetupTestStorage(t, config.Config{Database: config.DatabaseConfig{ConnectTimeout: 30 * time.Second}})
+	queue := storage.CommitmentQueue()
+	request := testutil.CreateTestCertificationRequest(t, "stale_expiry")
+	request.EffectiveTimeout = 1000
+	require.NoError(t, queue.Store(ctx, request))
+	oldDelivery, err := queue.GetByStateID(ctx, request.StateID)
+	require.NoError(t, err)
+	require.NotNil(t, oldDelivery)
+
+	rm := newStatusRM(t)
+	rm.commitmentQueue = queue
+	rm.startStatusRound(t, 1, 1000)
+	drops, err := rm.processMiniBatch(ctx, []*models.CertificationRequest{oldDelivery})
+	require.NoError(t, err)
+	require.Len(t, drops, 1)
+	require.True(t, drops[0].expired)
+
+	// Replay an expired delivery buffered before the legacy row was reopened.
+	require.NoError(t, queue.MarkProcessed(ctx, []interfaces.CertificationRequestAck{{StateID: request.StateID}}))
+	request.EffectiveTimeout = 9000
+	require.NoError(t, queue.Store(ctx, request))
+	require.True(t, rm.MarkRequestAdmitted(request.StateID, request.EffectiveTimeout))
+	rm.resolveDroppedCommitments(ctx, drops)
+
+	require.Equal(t, api.ProofStatusPending, rm.ProofStatus(request.StateID))
+	row, err := queue.GetByStateID(ctx, request.StateID)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.Equal(t, oldDelivery.ID, row.ID)
+	require.Equal(t, request.EffectiveTimeout, row.EffectiveTimeout)
+	require.Nil(t, row.ProcessedAt)
 }

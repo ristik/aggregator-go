@@ -38,7 +38,8 @@ type CommitmentQueue interface {
 	MarkProcessed(ctx context.Context, entries []CertificationRequestAck) error
 
 	// Discard removes terminally rejected or expired queue entries by queue identity.
-	Discard(ctx context.Context, requests []*models.CertificationRequest) error
+	// It returns the deliveries it retired, including partial progress on error.
+	Discard(ctx context.Context, requests []*models.CertificationRequest) ([]*models.CertificationRequest, error)
 
 	// Delete removes processed certification requests
 	Delete(ctx context.Context, stateIDs []api.StateID) error
