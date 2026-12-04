@@ -34,8 +34,11 @@ type CommitmentQueue interface {
 	// StreamCertificationRequests continuously streams certification requests to the provided channel
 	StreamCertificationRequests(ctx context.Context, certificationRequestChannel chan<- *models.CertificationRequest) error
 
-	// MarkProcessed marks certification requests as processed
+	// MarkProcessed acknowledges requests whose state has a finalized record.
 	MarkProcessed(ctx context.Context, entries []CertificationRequestAck) error
+
+	// Discard removes terminally rejected or expired queue entries by queue identity.
+	Discard(ctx context.Context, requests []*models.CertificationRequest) error
 
 	// Delete removes processed certification requests
 	Delete(ctx context.Context, stateIDs []api.StateID) error

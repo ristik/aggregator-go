@@ -397,7 +397,7 @@ func (bs *BlockStorage) SetFinalizingWithCertificate(ctx context.Context, block 
 	if block == nil {
 		return errors.New("block is nil")
 	}
-	filter := bson.M{"index": bigIntToDecimal128(block.Index)}
+	filter := bson.M{"index": bigIntToDecimal128(block.Index), "status": bson.M{"$ne": models.FinalityStatusAbandoned}}
 	update := certificateUpdate(block, bson.M{
 		"finalized": false,
 		"status":    models.FinalityStatusFinalizing,
@@ -408,7 +408,7 @@ func (bs *BlockStorage) SetFinalizingWithCertificate(ctx context.Context, block 
 		return fmt.Errorf("failed to set block as finalizing with certificate: %w", err)
 	}
 	if result.MatchedCount == 0 {
-		return fmt.Errorf("block %s not found", block.Index.String())
+		return fmt.Errorf("block %s missing or abandoned", block.Index.String())
 	}
 	return nil
 }
@@ -419,8 +419,7 @@ func (bs *BlockStorage) SetFinalizedWithCertificate(ctx context.Context, block *
 	if block == nil {
 		return errors.New("block is nil")
 	}
-	indexDecimal := bigIntToDecimal128(block.Index)
-	filter := bson.M{"index": indexDecimal}
+	filter := bson.M{"index": bigIntToDecimal128(block.Index), "status": bson.M{"$ne": models.FinalityStatusAbandoned}}
 	update := certificateUpdate(block, bson.M{
 		"finalized": true,
 		"status":    models.FinalityStatusFinalized,
@@ -431,7 +430,7 @@ func (bs *BlockStorage) SetFinalizedWithCertificate(ctx context.Context, block *
 		return fmt.Errorf("failed to set block as finalized with certificate: %w", err)
 	}
 	if result.MatchedCount == 0 {
-		return fmt.Errorf("block %s not found", block.Index.String())
+		return fmt.Errorf("block %s missing or abandoned", block.Index.String())
 	}
 	return nil
 }

@@ -285,6 +285,10 @@ func (q *resetRecordingCommitmentQueue) MarkProcessed(context.Context, []interfa
 	return nil
 }
 
+func (q *resetRecordingCommitmentQueue) Discard(context.Context, []*models.CertificationRequest) error {
+	return nil
+}
+
 func (q *resetRecordingCommitmentQueue) Delete(context.Context, []api.StateID) error {
 	return nil
 }

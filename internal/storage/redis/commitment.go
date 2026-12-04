@@ -497,11 +497,6 @@ func (cs *CommitmentStorage) GetUnprocessedBatchWithCursor(ctx context.Context, 
 
 // MarkProcessed acknowledges commitments using their Redis stream IDs.
 func (cs *CommitmentStorage) MarkProcessed(ctx context.Context, entries []interfaces.CertificationRequestAck) error {
-	if len(entries) == 0 {
-		return nil
-	}
-	startTime := time.Now()
-
 	streamIDs := make([]string, len(entries))
 	for i, entry := range entries {
 		if entry.StreamID == "" {
@@ -509,6 +504,26 @@ func (cs *CommitmentStorage) MarkProcessed(ctx context.Context, entries []interf
 		}
 		streamIDs[i] = entry.StreamID
 	}
+	return cs.acknowledge(ctx, streamIDs)
+}
+
+// Discard retires the exact stream entries for terminally rejected requests.
+func (cs *CommitmentStorage) Discard(ctx context.Context, requests []*models.CertificationRequest) error {
+	streamIDs := make([]string, len(requests))
+	for i, request := range requests {
+		if request.StreamID == "" {
+			return fmt.Errorf("missing stream ID for stateID %s", request.StateID.String())
+		}
+		streamIDs[i] = request.StreamID
+	}
+	return cs.acknowledge(ctx, streamIDs)
+}
+
+func (cs *CommitmentStorage) acknowledge(ctx context.Context, streamIDs []string) error {
+	if len(streamIDs) == 0 {
+		return nil
+	}
+	startTime := time.Now()
 
 	ackBatchSize := cs.batchConfig.AckBatchSize
 	if ackBatchSize <= 0 {
