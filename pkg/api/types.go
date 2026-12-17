@@ -111,8 +111,8 @@ func NewNoDeletionProof(proof HexBytes) *NoDeletionProof {
 // GetInclusionProofRequestV2 represents the get_inclusion_proof JSON-RPC request
 type GetInclusionProofRequestV2 struct {
 	StateID StateID `json:"stateId"`
-	// IncludeStatus opts in to {"proof": <unchanged result>, "status": <hint>} (see
-	// IncludedProofStatusResponse). Without it the result is exactly the v2 hex-CBOR string.
+	// IncludeStatus opts in to {"proof": <unchanged result>, "status": <hint>, "recordBlockNumber"?: <n>}
+	// (see IncludedProofStatusResponse). Without it the result is exactly the v2 hex-CBOR string.
 	// Old servers ignore the field, so a string result means "status unsupported".
 	IncludeStatus bool `json:"includeStatus,omitempty"`
 
@@ -242,6 +242,16 @@ type GetNoDeletionProofResponse struct {
 // GetBlockHeightResponse represents the get_block_height JSON-RPC response
 type GetBlockHeightResponse struct {
 	BlockNumber *BigInt `json:"blockNumber"`
+	// Commitments is the shard's count of certified leaves since genesis, as
+	// reported by the aggregator. Omitted when the shard has no counter.
+	Commitments *CommitmentCount `json:"commitments,omitempty"`
+}
+
+// CommitmentCount is the number of distinct certified states (leaves) on this
+// shard since genesis, up to and including block CountedThroughBlock.
+type CommitmentCount struct {
+	Count               *BigInt `json:"count"`
+	CountedThroughBlock *BigInt `json:"countedThroughBlock"`
 }
 
 // GetBlockRequest represents the get_block JSON-RPC request

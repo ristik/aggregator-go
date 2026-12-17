@@ -16,7 +16,7 @@ require (
 	github.com/testcontainers/testcontainers-go/modules/mongodb v0.39.0
 	github.com/testcontainers/testcontainers-go/modules/redis v0.40.0
 	github.com/unicitynetwork/bft-core v1.1.1-0.20261019010732-0800b70ef621
-	github.com/unicitynetwork/bft-go-base v1.1.1-0.20261109140746-dbf94198f25e
+	github.com/unicitynetwork/bft-go-base v1.2.0
 	go.mongodb.org/mongo-driver v1.17.4
 	go.opentelemetry.io/otel/metric v1.38.0
 	go.opentelemetry.io/otel/trace v1.38.0
@@ -273,5 +273,5 @@ require (
 )
 
 // Pin: ristik/bft-core integration/enshrined-evm at the merge of bft-core#1001 (53be38da: gettrustbase uses bft-go-base's response and bundle code). bft-go-base is
-// the upstream module, unreplaced, at the merged dbf94198 (#20).
+// the upstream module, unreplaced, at v1.2.0.
 replace github.com/unicitynetwork/bft-core => github.com/ristik/bft-core v1.1.1-0.20261109164040-53be38dab1f2
