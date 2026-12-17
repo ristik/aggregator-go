@@ -3,15 +3,15 @@
   "version": 1,
   "generator": {
     "command": "UC_FIXTURE_AGGREGATOR_COMMIT=$(git rev-parse HEAD) go run ./cmd/gen-uc-consolidation-fixtures -out testdata/uc-consolidation/v1",
-    "toolchain": "go1.27.3",
+    "toolchain": "go1.27.5",
     "commits": {
-      "aggregator-go": "5dc939966d12e218a0279cd6138ec731300185b0",
+      "aggregator-go": "8e5fbcb36f346df207e80b61e6598dabe0a17458",
       "bft-core": "f94b4b410059",
-      "bft-go-base": "81ee667315cb"
+      "bft-go-base": "v1.2.0"
     },
     "modules": {
       "github.com/unicitynetwork/bft-core": "v1.1.1-0.20261107234634-f94b4b410059",
-      "github.com/unicitynetwork/bft-go-base": "v1.1.1-0.20261107183428-81ee667315cb"
+      "github.com/unicitynetwork/bft-go-base": "v1.2.0"
     }
   },
   "limits": {
