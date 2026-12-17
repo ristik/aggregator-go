@@ -13,6 +13,7 @@ import (
 	"github.com/unicitynetwork/bft-go-base/types"
 
 	"github.com/unicitynetwork/aggregator-go/internal/bft/rest"
+	"github.com/unicitynetwork/aggregator-go/internal/commitmentcount"
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/events"
 	"github.com/unicitynetwork/aggregator-go/internal/gateway"
@@ -28,6 +29,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
 	"github.com/unicitynetwork/aggregator-go/internal/storage"
 	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
+	"github.com/unicitynetwork/aggregator-go/internal/storage/mongodb"
 	"github.com/unicitynetwork/aggregator-go/internal/trustbase"
 	"github.com/unicitynetwork/aggregator-go/internal/utb"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
@@ -230,8 +232,47 @@ func main() {
 		st := waitRegistry.Stats()
 		return metrics.LongPollGauges{Reserved: st.Reserved, Queued: st.Queued, Running: st.Running}
 	})
+
+	// The leader selector is set below when HA is enabled.
+	var ls leaderSelector
+
+	// The shard's commitment count since genesis: advanced by an indexer that steps only on the
+	// leader (always without HA), woken after each finalization, and read by get_block_height.
+	var countIndexer *commitmentcount.Indexer
+	var countStore *mongodb.CommitmentCountStorage
+	if commitmentcount.Enabled(cfg) {
+		if s, ok := storageInstance.(interface {
+			CommitmentCountStorage() *mongodb.CommitmentCountStorage
+		}); ok {
+			countStore = s.CommitmentCountStorage()
+			// Reads ls on every step: it is assigned after this closure is built.
+			active := func(ctx context.Context) bool {
+				if ls == nil {
+					return true
+				}
+				leader, err := ls.IsLeader(ctx)
+				return err == nil && leader
+			}
+			countIndexer = commitmentcount.NewIndexer(countStore, storageInstance.BlockStorage().GetLatestNumber, commitmentcount.Options{
+				PageSize:      10_000,
+				SweepInterval: 5 * time.Second,
+				PageYield:     50 * time.Millisecond,
+				Active:        active,
+			}, log)
+		} else {
+			log.WithComponent("main").Error("Commitment count needs MongoDB storage; continuing without it")
+		}
+	}
+
 	if n, ok := roundManager.(interface{ SetWaitNotifier(func()) }); ok {
-		n.SetWaitNotifier(waitRegistry.Notify)
+		if countIndexer != nil {
+			n.SetWaitNotifier(func() {
+				waitRegistry.Notify()
+				countIndexer.Nudge()
+			})
+		} else {
+			n.SetWaitNotifier(waitRegistry.Notify)
+		}
 	}
 
 	// Initialize round manager (SMT restoration, etc.)
@@ -241,7 +282,6 @@ func main() {
 	}
 
 	// Initialize leader selector and block syncer if enabled
-	var ls leaderSelector
 	var bs blockSyncer
 	if cfg.HA.Enabled {
 		log.WithComponent("main").Info("High availability mode enabled")
@@ -279,10 +319,21 @@ func main() {
 		}
 	}
 
+	if countIndexer != nil {
+		go countIndexer.Run(ctx)
+	}
+
 	aggregatorService, err := service.NewService(ctx, cfg, log, roundManager, commitmentQueue, storageInstance, ls)
 	if err != nil {
 		log.WithComponent("main").Error("Failed to create service", "error", err.Error())
 		gracefulExit(asyncLogger, 1)
+	}
+	if countStore != nil {
+		if s, ok := aggregatorService.(interface {
+			SetCommitmentCountReader(service.CommitmentCountReader)
+		}); ok {
+			s.SetCommitmentCountReader(countStore)
+		}
 	}
 
 	// Initialize gateway server

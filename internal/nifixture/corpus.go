@@ -1194,7 +1194,7 @@ func generatorModules() (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := modfile.ParseLax(path, data, nil)
+	f, err := modfile.Parse(path, data, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1204,6 +1204,15 @@ func generatorModules() (map[string]string, error) {
 		for _, w := range want {
 			if r.Mod.Path == w {
 				out[w] = r.Mod.Version
+				// Record the effective pin, as the consolidation corpus does.
+				for _, rep := range f.Replace {
+					if rep.Old.Path == w && (rep.Old.Version == "" || rep.Old.Version == r.Mod.Version) && rep.New.Version != "" {
+						out[w] = rep.New.Version
+						if rep.Old.Version != "" {
+							break
+						}
+					}
+				}
 			}
 		}
 	}

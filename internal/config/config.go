@@ -32,6 +32,15 @@ type Config struct {
 	Sharding   ShardingConfig   `mapstructure:"sharding"`
 	Chain      ChainConfig      `mapstructure:"chain"`
 	Signing    SigningConfig    `mapstructure:"signing"`
+
+	CommitmentCount CommitmentCountConfig `mapstructure:"commitment_count"`
+}
+
+// CommitmentCountConfig controls the per-shard count of leaves certified since
+// genesis that get_block_height reports. It runs only with BFT enabled, in
+// standalone or bft-shard mode.
+type CommitmentCountConfig struct {
+	Enabled bool `mapstructure:"enabled"` // COMMITMENT_COUNT_ENABLED
 }
 
 // SigningConfig holds the aggregator's signing key configuration
@@ -516,6 +525,9 @@ func Load() (*Config, error) {
 				ParentPollInterval: getEnvDurationOrDefault("SHARDING_CHILD_PARENT_POLL_INTERVAL", "100ms"),
 			},
 		},
+	}
+	config.CommitmentCount = CommitmentCountConfig{
+		Enabled: getEnvBoolOrDefault("COMMITMENT_COUNT_ENABLED", true),
 	}
 	config.Signing = SigningConfig{
 		KeyFile: getEnvOrDefault("SIGNING_KEY_FILE", ""),

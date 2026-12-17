@@ -1,6 +1,6 @@
 # Executable API Documentation
 
-This directory contains documentation for the Unicity Aggregator JSON-RPC API.
+This directory contains documentation for the Unicity Aggregator JSON-RPC API and HTTP infrastructure endpoints.
 
 ## 🚀 Executable Interactive Documentation
 
@@ -29,8 +29,8 @@ The service provides **executable** interactive API documentation accessible at 
 
 1. **`certification_request`** - Submit state transition requests
 2. **`get_inclusion_proof.v2`** - Retrieve inclusion proofs for certification requests
-3. **`get_no_deletion_proof`** - Get global no-deletion proofs
-4. **`get_block_height`** - Get current blockchain height
+3. **`get_no_deletion_proof`** - Unsupported (JSON-RPC error `-32601`)
+4. **`get_block_height`** - Get current blockchain height and, when available, the shard commitment count
 5. **`get_block`** - Retrieve block information
 6. **`get_block_records`** - Get all certification requests in a block
 
@@ -38,6 +38,7 @@ The service provides **executable** interactive API documentation accessible at 
 
 - **`GET /health`** - Service health and leadership status
 - **`GET /docs`** - Interactive API documentation
+- **`GET /api/v1/trustbases`** - [Trust-base history](#trust-base-history) (optional V2 configuration)
 
 ## JSON-RPC 2.0 Protocol
 
@@ -131,3 +132,18 @@ The API documentation is generated programmatically from method definitions in `
 - **Real examples** with valid hex strings and proper formatting
 
 This ensures documentation stays synchronized with the actual API implementation.
+
+## Trust-base history
+
+By default, `GET /api/v1/trustbases` returns the V1 trust bases. On the integration branch, enable signed V2 history with BFT enabled and an independently authenticated `UTB_GENESIS_ID` (0x-prefixed genesis EntryID). Supply exactly one of the following files.
+
+- `UTB_BUNDLE_FILE` holds the signed history from genesis in a tagged CBOR bundle.
+- `UTB_GENESIS_FILE` holds the canonical genesis entry for a fresh chain.
+
+Each replica verifies the history against the pin and persists it in its own Bolt file (`UTB_ENTRIES_DB`, default `utb-entries.db`). Keep that file across restarts. The BFT client verifies new entries from certification responses and fetches missing entries from roots over GetTrustBase. In this mode V1 trust-base files are skipped and the HTTP PUT route is disabled.
+
+```
+GET /api/v1/trustbases?from=E[&to=E][&snapshotEnd=E&snapshotEntryId=0x..][&maxEntries=N]
+```
+
+The V2 response is a tagged GetTrustBase page (`application/cbor`, tag 39015). The default start is the genesis epoch. Continue from `nextEpoch` and echo the page's `effectiveEnd` and `endEntryID` as `snapshotEnd` and `snapshotEntryId`. Replicas may serve different verified prefixes while catching up. Verify each entry from the last trusted entry.
