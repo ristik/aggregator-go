@@ -1255,9 +1255,13 @@ func (c *BFTClientImpl) PendingViewConfigs(view []byte, uc *types.UnicityCertifi
 			whenResolved()
 		}
 	}
+	// One callback per registration set lets a later refusal withdraw just
+	// this view's waiters. A refused need never decrements remaining, so
+	// callbacks already handed back cannot complete an abandoned set.
+	cb := &confCallback{fn: done, stillNeeded: stillNeeded}
 	queued := 0
 	for _, n := range needs {
-		switch c.follow.request(n.shard, n.hash, n.hints, &confCallback{fn: done, stillNeeded: stillNeeded}) {
+		switch c.follow.request(n.shard, n.hash, n.hints, cb) {
 		case confQueued:
 			queued++
 		case confKnown:
@@ -1271,6 +1275,9 @@ func (c *BFTClientImpl) PendingViewConfigs(view []byte, uc *types.UnicityCertifi
 				return true
 			}
 		case confRefused:
+			if queued > 0 {
+				c.follow.cancelCallback(cb)
+			}
 			c.logger.Warn("A stored partition view could not be deferred: shard configuration lookups are at capacity", "shard", n.shard.String())
 			return false
 		}

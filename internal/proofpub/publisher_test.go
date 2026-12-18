@@ -551,6 +551,68 @@ func Test_Notify_OnlyForInvalidationAndLateMaterial(t *testing.T) {
 
 // ---- deferred stored views: publish first, then resolve, then attach, whatever order the resolution finishes in
 
+// Hold the callback past hand-back so the catalog can change before it runs.
+type heldConfigs struct {
+	calls       int
+	stillNeeded func() bool
+	resume      func()
+}
+
+func (c *heldConfigs) PendingViewConfigs(_ []byte, _ *types.UnicityCertificate, _ types.SealVerifier, needed func() bool, resolved func()) bool {
+	c.calls++
+	c.stillNeeded, c.resume = needed, resolved
+	return true
+}
+
+func TestLateStoredViewCallbackDoesNotRequeue(t *testing.T) {
+	for _, change := range []string{"evicted", "filled"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			base := prooftest.New(t, 2, 1, prooftest.Hash("x"), 80)
+			e := newEnv(t, base)
+			root := commit(t, e.b, 1, 0, 20)
+			block, f := finalizedBlock(t, 1, root, 80, true)
+			sibling := base.View.Leaves[1].ShardID
+			base.Topo.ShardConfHashes[sibling.Key()] = prooftest.Hash("older pin")
+			pins := base.Provider(t)
+			pins.SetFollowing(map[string]bool{sibling.Key(): true})
+			pins.SetKnown(func(types.ShardID, []byte) bool { return false })
+			log, err := logger.New("error", "json", "", false)
+			require.NoError(t, err)
+			pub := proofpub.New(e.cat, e.b, pins, log)
+			pub.SetSealVerifier(f.Verifier())
+			cfg := &heldConfigs{}
+			pub.SetViewConfigs(cfg)
+			pub.EnsurePublishedAtStartup(ctx, block)
+			require.Equal(t, 1, cfg.calls)
+			require.True(t, cfg.stillNeeded())
+			digest := sha256.Sum256(block.UnicityCertificate)
+			id, _, ok := e.cat.ViewForDigest(digest)
+			require.True(t, ok)
+
+			if change == "evicted" {
+				// Repeat the same block until just its original certification falls out.
+				var repeat *models.Block
+				for i := range proofview.DefaultLimits().MaxAttachmentsPerView {
+					repeat, _ = finalizedBlock(t, 1, root, 81+uint64(i), false)
+					require.NoError(t, e.cat.AttachCertification(ctx, id, root, proofview.Certification{UC: repeat.UnicityCertificate}))
+				}
+				_, _, ok = e.cat.ViewForDigest(digest)
+				require.False(t, ok)
+				require.True(t, e.cat.NeedsPartitionView(id, root, sha256.Sum256(repeat.UnicityCertificate)))
+			} else {
+				require.NoError(t, e.cat.AttachCertification(ctx, id, root, proofview.Certification{UC: block.UnicityCertificate, PartitionView: f.Raw}))
+				got, ok := e.cat.PartitionViewForDigest(digest)
+				require.True(t, ok)
+				require.Equal(t, f.Raw, got)
+			}
+			require.False(t, cfg.stillNeeded())
+			cfg.resume() // the old pin still fails validation, so an unguarded callback would register again
+			require.Equal(t, 1, cfg.calls)
+		})
+	}
+}
+
 type flipConfigs struct {
 	known     *atomic.Bool
 	syncRun   bool // run the callback during registration, before PendingViewConfigs returns

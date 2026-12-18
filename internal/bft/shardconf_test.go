@@ -1163,6 +1163,59 @@ func TestExpiryIsNotResolutionForADurableViewsCallback(t *testing.T) {
 	require.Empty(t, fl.pending)
 }
 
+func TestRefusedStoredViewReleasesOnlyItsOwnWaiters(t *testing.T) {
+	root := prooftest.Hash("root")
+	base := prooftest.New(t, 2, 1, root, 80)
+	c, _ := newProofClient(t, &stubRoundManager{}, base)
+	start := &types.PartitionDescriptionRecord{NetworkID: prooftest.NetworkID, PartitionID: prooftest.Partition, ShardID: base.Shard}
+	fl := newShardConfFollower(&confServer{}, start, base.UC.ShardConfHash)
+	c.follow = fl
+	c.followTopology()
+
+	// The first sibling shares a lookup, the second needs a new one, and the third is full.
+	leaves := base.View.Leaves
+	shared, fresh, full := leaves[1].ShardID, leaves[2].ShardID, leaves[3].ShardID
+	hashes := map[string][]byte{shared.Key(): prooftest.Hash("shared"), fresh.Key(): prooftest.Hash("fresh"), full.Key(): prooftest.Hash("full")}
+	c.proofTopology.(*proofmaterial.StaticTopology).SetFollowing(map[string]bool{shared.Key(): true, fresh.Key(): true, full.Key(): true})
+	view := prooftest.NewWithConfs(t, prooftest.Partition, 2, 2, root, 81, hashes)
+	other := &confCallback{fn: func() {}}
+	require.Equal(t, confQueued, fl.request(shared, hashes[shared.Key()], nil, other))
+	sharedKey := shared.Key() + "/" + string(hashes[shared.Key()])
+	original := fl.pending[sharedKey]
+	for range maxConfWaiters {
+		require.Equal(t, confQueued, fl.request(full, hashes[full.Key()], nil, new(int)))
+	}
+	before := fl.backlogLocked()
+	pending := c.PendingViewConfigs(view.Raw, view.UC, base.Verifier()(t.Context()), func() bool { return true }, func() {
+		t.Error("a refused view cannot finish")
+	})
+	require.False(t, pending)
+	require.Equal(t, before, fl.backlogLocked())
+	require.NotContains(t, fl.pending, fresh.Key()+"/"+string(hashes[fresh.Key()]))
+	require.Same(t, original, fl.pending[sharedKey])
+	require.Len(t, original.waiters, 1)
+	require.Same(t, other, original.waiters[0])
+	require.Len(t, fl.pending[full.Key()+"/"+string(hashes[full.Key()])].waiters, maxConfWaiters)
+}
+
+func TestCancelCallbackAfterResolutionPreservesHandbackOrder(t *testing.T) {
+	f := newFollowFixture(t)
+	fl := f.c.follow
+	fl.deliver = func(any) bool { return false }
+	cancelled := &confCallback{fn: func() {}}
+	replay := &certification.CertificationResponse{Partition: utbtest.Partition}
+	other := &confCallback{fn: func() {}}
+	for _, w := range []any{replay, cancelled, other} {
+		require.Equal(t, confQueued, fl.request(types.ShardID{}, f.h1, []uint64{1}, w))
+	}
+	f.resolve()
+	require.Len(t, fl.ready, 3)
+	fl.cancelCallback(cancelled)
+	require.Equal(t, 2, fl.backlogLocked())
+	require.Same(t, replay, fl.ready[0])
+	require.Same(t, other, fl.ready[1])
+}
+
 // With two needed configurations, the first can resolve before the second is found to be known already: the registration that completes
 // the set must run the callback (it used to report "nothing pending" and the view was dropped although every configuration was known).
 func TestAViewWithTwoNeedsAlwaysCompletesItsCallback(t *testing.T) {

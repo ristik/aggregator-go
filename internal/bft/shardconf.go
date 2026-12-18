@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -219,6 +220,22 @@ func (f *shardConfFollower) request(shard types.ShardID, sealed []byte, hints []
 		}
 	}
 	return confQueued
+}
+
+// cancelCallback releases a partially registered view's charges. A lookup can
+// finish between admissions, moving its callback to the hand-back queue.
+func (f *shardConfFollower) cancelCallback(cb *confCallback) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	match := func(w any) bool { return w == cb }
+	f.ready = slices.DeleteFunc(f.ready, match)
+	for key, l := range f.pending {
+		before := len(l.waiters)
+		l.waiters = slices.DeleteFunc(l.waiters, match)
+		if before > 0 && len(l.waiters) == 0 {
+			delete(f.pending, key)
+		}
+	}
 }
 
 // reclaimLocked makes room for the local shard's lookup by dropping the oldest sibling lookup that holds no response (one that holds a
