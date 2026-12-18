@@ -1045,6 +1045,92 @@ func TestTheWorkerStartsOnTheFirstLookupWithoutActivation(t *testing.T) {
 	}
 }
 
+// Four consecutive blocks share a root. Only the first two need the same missing sibling configuration.
+// Expiry must follow each block's retention, even when its replacement has the same root.
+func TestStoredViewWaitersExpireWithTheirBlocks(t *testing.T) {
+	ctx := t.Context()
+	backend := smtbackend.NewMemoryBackend(smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits)))
+	snap, err := backend.CreateSnapshot(ctx)
+	require.NoError(t, err)
+	res, err := snap.AddLeavesClassified(ctx, []smtbackend.LeafInput{{Key: make([]byte, api.StateTreeKeyLengthBytes), Value: make([]byte, 32)}})
+	require.NoError(t, err)
+	root := res.CandidateRoot
+	require.NoError(t, snap.Commit(ctx, smtbackend.CommitMetadata{BlockNumber: api.NewBigIntFromUint64(1), RootHash: root}))
+
+	base := prooftest.New(t, 1, 1, root, 80)
+	c, _ := newProofClient(t, &stubRoundManager{}, base)
+	sibling := base.View.Leaves[1].ShardID
+	c.proofTopology.(*proofmaterial.StaticTopology).SetFollowing(map[string]bool{sibling.Key(): true})
+	src := &confServer{fail: errors.New("source down")}
+	start := &types.PartitionDescriptionRecord{NetworkID: prooftest.NetworkID, PartitionID: prooftest.Partition, ShardID: base.Shard}
+	fl := newShardConfFollower(src, start, base.UC.ShardConfHash)
+	now := time.Unix(1000, 0)
+	fl.now = func() time.Time { return now }
+	c.follow = fl
+	c.followTopology()
+
+	limits := proofview.DefaultLimits()
+	limits.MaxViews = 2
+	cat, err := proofview.NewCatalog(limits)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cat.Close()) })
+	pub := proofpub.New(cat, backend, c.proofTopology, c.logger)
+	pub.SetSealVerifier(base.Verifier())
+	pub.SetViewConfigs(c)
+	missing := prooftest.Hash("missing sibling configuration")
+	publish := func(n uint64, withView bool) {
+		number := api.NewBigIntFromUint64(n)
+		if n > 1 {
+			snap, err := backend.CreateSnapshot(ctx)
+			require.NoError(t, err)
+			require.NoError(t, snap.Commit(ctx, smtbackend.CommitMetadata{BlockNumber: number, RootHash: root}))
+		}
+		f := prooftest.NewWithConfs(t, prooftest.Partition, 1, n, root, 80+n, map[string][]byte{sibling.Key(): missing})
+		uc, err := types.Cbor.Marshal(f.UC)
+		require.NoError(t, err)
+		block := models.NewBlock(number, "unicity", 0, "1.0", "test", root, nil, uc, 1)
+		block.Finalized = true
+		if withView {
+			block.PartitionView = f.Raw
+		}
+		pub.EnsurePublishedAtStartup(ctx, block)
+		require.True(t, cat.HasLatest(number, root, uc))
+	}
+	expire := func() {
+		now = now.Add(confPendingTTL + time.Second)
+		fl.process(ctx)
+	}
+
+	publish(1, true)
+	key := sibling.Key() + "/" + string(missing)
+	l := fl.pending[key]
+	require.NotNil(t, l)
+	require.Len(t, l.waiters, 1)
+	first := l.waiters[0]
+	publish(2, true)
+	require.Len(t, l.waiters, 2)
+	second := l.waiters[1]
+	expire()
+	require.Len(t, l.waiters, 2)
+	require.Same(t, first, l.waiters[0], "the historical block is still retained")
+	require.Equal(t, 2, fl.backlogLocked())
+	require.Len(t, src.calls, 1, "both retained views share a single retry")
+
+	publish(3, false)
+	expire()
+	require.Same(t, l, fl.pending[key])
+	require.Len(t, l.waiters, 1)
+	require.Same(t, second, l.waiters[0])
+	require.Equal(t, 1, fl.backlogLocked())
+	require.Len(t, src.calls, 2)
+
+	publish(4, false)
+	expire()
+	require.Empty(t, fl.pending)
+	require.Zero(t, fl.backlogLocked())
+	require.Len(t, src.calls, 2, "no retry after the last block was evicted")
+}
+
 // Expiry is not resolution: a lookup a durable view's callback waits for outlives the TTL, is retried with its backoff, and runs the callback
 // only when its configuration is actually known.
 func TestExpiryIsNotResolutionForADurableViewsCallback(t *testing.T) {
@@ -1077,6 +1163,59 @@ func TestExpiryIsNotResolutionForADurableViewsCallback(t *testing.T) {
 	require.Empty(t, fl.pending)
 }
 
+func TestRefusedStoredViewReleasesOnlyItsOwnWaiters(t *testing.T) {
+	root := prooftest.Hash("root")
+	base := prooftest.New(t, 2, 1, root, 80)
+	c, _ := newProofClient(t, &stubRoundManager{}, base)
+	start := &types.PartitionDescriptionRecord{NetworkID: prooftest.NetworkID, PartitionID: prooftest.Partition, ShardID: base.Shard}
+	fl := newShardConfFollower(&confServer{}, start, base.UC.ShardConfHash)
+	c.follow = fl
+	c.followTopology()
+
+	// The first sibling shares a lookup, the second needs a new one, and the third is full.
+	leaves := base.View.Leaves
+	shared, fresh, full := leaves[1].ShardID, leaves[2].ShardID, leaves[3].ShardID
+	hashes := map[string][]byte{shared.Key(): prooftest.Hash("shared"), fresh.Key(): prooftest.Hash("fresh"), full.Key(): prooftest.Hash("full")}
+	c.proofTopology.(*proofmaterial.StaticTopology).SetFollowing(map[string]bool{shared.Key(): true, fresh.Key(): true, full.Key(): true})
+	view := prooftest.NewWithConfs(t, prooftest.Partition, 2, 2, root, 81, hashes)
+	other := &confCallback{fn: func() {}}
+	require.Equal(t, confQueued, fl.request(shared, hashes[shared.Key()], nil, other))
+	sharedKey := shared.Key() + "/" + string(hashes[shared.Key()])
+	original := fl.pending[sharedKey]
+	for range maxConfWaiters {
+		require.Equal(t, confQueued, fl.request(full, hashes[full.Key()], nil, new(int)))
+	}
+	before := fl.backlogLocked()
+	pending := c.PendingViewConfigs(view.Raw, view.UC, base.Verifier()(t.Context()), func() bool { return true }, func() {
+		t.Error("a refused view cannot finish")
+	})
+	require.False(t, pending)
+	require.Equal(t, before, fl.backlogLocked())
+	require.NotContains(t, fl.pending, fresh.Key()+"/"+string(hashes[fresh.Key()]))
+	require.Same(t, original, fl.pending[sharedKey])
+	require.Len(t, original.waiters, 1)
+	require.Same(t, other, original.waiters[0])
+	require.Len(t, fl.pending[full.Key()+"/"+string(hashes[full.Key()])].waiters, maxConfWaiters)
+}
+
+func TestCancelCallbackAfterResolutionPreservesHandbackOrder(t *testing.T) {
+	f := newFollowFixture(t)
+	fl := f.c.follow
+	fl.deliver = func(any) bool { return false }
+	cancelled := &confCallback{fn: func() {}}
+	replay := &certification.CertificationResponse{Partition: utbtest.Partition}
+	other := &confCallback{fn: func() {}}
+	for _, w := range []any{replay, cancelled, other} {
+		require.Equal(t, confQueued, fl.request(types.ShardID{}, f.h1, []uint64{1}, w))
+	}
+	f.resolve()
+	require.Len(t, fl.ready, 3)
+	fl.cancelCallback(cancelled)
+	require.Equal(t, 2, fl.backlogLocked())
+	require.Same(t, replay, fl.ready[0])
+	require.Same(t, other, fl.ready[1])
+}
+
 // With two needed configurations, the first can resolve before the second is found to be known already: the registration that completes
 // the set must run the callback (it used to report "nothing pending" and the view was dropped although every configuration was known).
 func TestAViewWithTwoNeedsAlwaysCompletesItsCallback(t *testing.T) {
@@ -1105,7 +1244,7 @@ func TestAViewWithTwoNeedsAlwaysCompletesItsCallback(t *testing.T) {
 		c.authn.withShardConfFollower(fl, before.Topo.ShardConfHashes[ours.Key()])
 		c.followTopology()
 		var ran atomic.Int32
-		pending := c.PendingViewConfigs(after.Raw, after.UC, before.Verifier()(context.Background()), func() { ran.Add(1) })
+		pending := c.PendingViewConfigs(after.Raw, after.UC, before.Verifier()(context.Background()), func() bool { return true }, func() { ran.Add(1) })
 		require.True(t, pending, "round %d: both configurations are unknown at first", i)
 		require.Eventually(t, func() bool { return ran.Load() >= 1 }, 5*time.Second, time.Millisecond, "round %d: the callback never ran", i)
 		time.Sleep(time.Millisecond)

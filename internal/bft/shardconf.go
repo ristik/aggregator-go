@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -221,6 +222,22 @@ func (f *shardConfFollower) request(shard types.ShardID, sealed []byte, hints []
 	return confQueued
 }
 
+// cancelCallback releases a partially registered view's charges. A lookup can
+// finish between admissions, moving its callback to the hand-back queue.
+func (f *shardConfFollower) cancelCallback(cb *confCallback) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	match := func(w any) bool { return w == cb }
+	f.ready = slices.DeleteFunc(f.ready, match)
+	for key, l := range f.pending {
+		before := len(l.waiters)
+		l.waiters = slices.DeleteFunc(l.waiters, match)
+		if before > 0 && len(l.waiters) == 0 {
+			delete(f.pending, key)
+		}
+	}
+}
+
 // reclaimLocked makes room for the local shard's lookup by dropping the oldest sibling lookup that holds no response (one that holds a
 // response is never dropped). Siblings never displace anything.
 func (f *shardConfFollower) reclaimLocked(local bool) bool {
@@ -248,13 +265,15 @@ func (f *shardConfFollower) expireLocked(now time.Time) {
 		if now.Sub(l.born) <= confPendingTTL {
 			continue
 		}
-		// Expiry is not resolution. A lookup that a durable view's callback waits for is retained, and retried with its backoff, until its
-		// configuration is known (it is no longer wanted when its block is superseded: the callback then finds nothing to attach to). Responses to
-		// replay are handed back: the message loop verifies them again and queues a fresh lookup if still needed.
+		// Expiry is not resolution. Keep retrying for each retained view, but
+		// release obsolete callbacks without running them. Responses still go
+		// back to the message loop for verification and possible re-registration.
 		var keep []any
 		for _, w := range l.waiters {
-			if _, isCallback := w.(*confCallback); isCallback {
-				keep = append(keep, w)
+			if cb, isCallback := w.(*confCallback); isCallback {
+				if cb.stillNeeded == nil || cb.stillNeeded() {
+					keep = append(keep, w)
+				}
 			} else {
 				f.ready = append(f.ready, w)
 			}

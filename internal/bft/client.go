@@ -1207,12 +1207,16 @@ func (c *BFTClientImpl) redeliver(m any) bool {
 }
 
 // confCallback is a waiter that runs a function once its lookup resolves (not a response to replay).
-type confCallback struct{ fn func() }
+type confCallback struct {
+	fn          func()
+	stillNeeded func() bool // catalog check only, called under the follower mutex at expiry
+}
 
 // PendingViewConfigs implements proofpub.ViewConfigs: the stored view of the durable finalized block is authenticated by its seal first (the
 // pins aside), then every following shard whose leaf commits to a configuration this client has not resolved gets a lookup on the existing
-// worker. It reports whether any was queued; whenResolved runs once, after all of them resolved.
-func (c *BFTClientImpl) PendingViewConfigs(view []byte, uc *types.UnicityCertificate, verifier types.SealVerifier, whenResolved func()) bool {
+// worker. It reports whether resolution was queued. While the view is still needed,
+// whenResolved runs once after all the configurations have been resolved.
+func (c *BFTClientImpl) PendingViewConfigs(view []byte, uc *types.UnicityCertificate, verifier types.SealVerifier, stillNeeded func() bool, whenResolved func()) bool {
 	topo, static := c.proofTopology.(*proofmaterial.StaticTopology)
 	if !static || c.follow == nil || verifier == nil {
 		return false
@@ -1251,9 +1255,13 @@ func (c *BFTClientImpl) PendingViewConfigs(view []byte, uc *types.UnicityCertifi
 			whenResolved()
 		}
 	}
+	// One callback per registration set lets a later refusal withdraw just
+	// this view's waiters. A refused need never decrements remaining, so
+	// callbacks already handed back cannot complete an abandoned set.
+	cb := &confCallback{fn: done, stillNeeded: stillNeeded}
 	queued := 0
 	for _, n := range needs {
-		switch c.follow.request(n.shard, n.hash, n.hints, &confCallback{fn: done}) {
+		switch c.follow.request(n.shard, n.hash, n.hints, cb) {
 		case confQueued:
 			queued++
 		case confKnown:
@@ -1267,6 +1275,9 @@ func (c *BFTClientImpl) PendingViewConfigs(view []byte, uc *types.UnicityCertifi
 				return true
 			}
 		case confRefused:
+			if queued > 0 {
+				c.follow.cancelCallback(cb)
+			}
 			c.logger.Warn("A stored partition view could not be deferred: shard configuration lookups are at capacity", "shard", n.shard.String())
 			return false
 		}
