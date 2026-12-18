@@ -128,9 +128,10 @@ func New(catalog *proofview.Catalog, backend smtbackend.Backend, topology proofm
 
 // ViewConfigs resolves, through the client's seal-verified lookup path and its single worker, the shard configurations a stored partition view
 // needs under the topology rules (a following pin whose leaf commits to a configuration not resolved yet). It reports whether it queued any
-// resolution; whenResolved is called once, after every one of them resolved.
+// resolution. The worker may discard expired waiters when stillNeeded returns false.
+// Otherwise whenResolved runs once after all dependencies resolve.
 type ViewConfigs interface {
-	PendingViewConfigs(view []byte, uc *types.UnicityCertificate, verifier types.SealVerifier, whenResolved func()) bool
+	PendingViewConfigs(view []byte, uc *types.UnicityCertificate, verifier types.SealVerifier, stillNeeded func() bool, whenResolved func()) bool
 }
 
 // SetViewConfigs makes the publisher resolve the configurations a stored view needs before it publishes the view, instead of dropping a view
@@ -344,6 +345,12 @@ func (p *Publisher) revalidatedView(ctx context.Context, block *models.Block, uc
 // resolution is queued again (with its callback, which runs this function again) until the view validates or the block is no longer
 // retained (superseded); a view that fails for any other reason is dropped.
 func (p *Publisher) completeStoredView(block *models.Block, uc *types.UnicityCertificate) {
+	id := proofview.BlockIdentity{Number: block.Index, ConfigLineage: uc.ShardConfHash}
+	digest := sha256.Sum256(block.UnicityCertificate)
+	stillNeeded := func() bool { return p.catalog.NeedsPartitionView(id, block.RootHash, digest) }
+	if !stillNeeded() {
+		return // a late callback must not register more work for a retired certification
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var verifier types.SealVerifier
@@ -356,7 +363,7 @@ func (p *Publisher) completeStoredView(block *models.Block, uc *types.UnicityCer
 	_, view, err := proofmaterial.ValidateView(block.PartitionView, uc, verifier, p.topology)
 	if err != nil {
 		// a configuration may still be missing: queue it (the callback comes back here), unless nothing is pending for it
-		if p.configs != nil && p.configs.PendingViewConfigs(block.PartitionView, uc, verifier, func() { p.completeStoredView(block, uc) }) {
+		if p.configs != nil && p.configs.PendingViewConfigs(block.PartitionView, uc, verifier, stillNeeded, func() { p.completeStoredView(block, uc) }) {
 			return
 		}
 		if _, _, again := proofmaterial.ValidateView(block.PartitionView, uc, verifier, p.topology); again == nil {
@@ -367,7 +374,6 @@ func (p *Publisher) completeStoredView(block *models.Block, uc *types.UnicityCer
 		metrics.ProofViewPublicationTotal.WithLabelValues("view_dropped").Inc()
 		return
 	}
-	id := proofview.BlockIdentity{Number: block.Index, ConfigLineage: append([]byte(nil), uc.ShardConfHash...)}
 	switch err := p.catalog.AttachCertification(ctx, id, block.RootHash, proofview.Certification{UC: block.UnicityCertificate, PartitionView: view}); {
 	case err == nil:
 		metrics.ProofViewPublicationTotal.WithLabelValues(ResultAttached).Inc()

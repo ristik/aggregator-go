@@ -558,7 +558,7 @@ type flipConfigs struct {
 	callbacks atomic.Int32
 }
 
-func (c *flipConfigs) PendingViewConfigs(_ []byte, _ *types.UnicityCertificate, _ types.SealVerifier, whenResolved func()) bool {
+func (c *flipConfigs) PendingViewConfigs(_ []byte, _ *types.UnicityCertificate, _ types.SealVerifier, _ func() bool, whenResolved func()) bool {
 	c.known.Store(true)
 	if c.reportNo {
 		return false
