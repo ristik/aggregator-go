@@ -287,6 +287,37 @@ func TestPendingEntryCap(t *testing.T) {
 	require.True(t, tr.MarkPending(sid(149), 1<<40), "room again once entries leave")
 }
 
+func TestAdmissionAtCapacityReconcilesOnlyPriorExpiry(t *testing.T) {
+	// Distinct observations can have the same wall-clock timestamp.
+	tr := New(Config{MaxPending: 1, Now: func() time.Time { return time.Unix(1000, 0) }})
+	id := sid(1)
+	tr.MarkExpired(id)
+	require.True(t, tr.MarkPending(sid(2), 500))
+
+	added, reject := tr.BeginAdmission(id, 600)
+	require.False(t, added)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id))
+	reject(0)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id))
+
+	_, late := tr.BeginAdmission(id, 600)
+	tr.MarkExpired(id)
+	late(600)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id), "preserve a newer expiry")
+
+	_, accept := tr.BeginAdmission(id, 700)
+	accept(700)
+	require.Equal(t, api.ProofStatusUnknown, tr.Status(id))
+	require.Equal(t, api.ProofStatusPending, tr.Status(sid(2)))
+	pending, expired := tr.Counts()
+	require.Equal(t, 1, pending)
+	require.Zero(t, expired)
+
+	tr.MarkExpired(id)
+	require.False(t, tr.MarkPending(id, 800))
+	require.Equal(t, api.ProofStatusUnknown, tr.Status(id), "an already confirmed admission follows the same rule")
+}
+
 func TestAdmissionCompletionIsBoundToPendingEntry(t *testing.T) {
 	c := &clock{now: time.Unix(1000, 0), ref: 100}
 	tr := newTracker(c, 10, time.Minute)
