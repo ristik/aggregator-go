@@ -1503,7 +1503,7 @@ func TestCertificationRequestKeepsPendingMarkWhenAnotherCopyIsQueued(t *testing.
 
 func TestMongoRetryUsesAdmittedDeadline(t *testing.T) {
 	ctx := t.Context()
-	storage := testutil.SetupTestStorage(t, config.Config{})
+	storage := testutil.SetupTestStorage(t, config.Config{Database: config.DatabaseConfig{ConnectTimeout: 30 * time.Second}})
 	queue := storage.CommitmentQueue()
 	log, err := logger.New("error", "text", "stdout", false)
 	require.NoError(t, err)
