@@ -162,7 +162,7 @@ type (
 	}
 
 	DurableProposalFinalizer interface {
-		FinalizeCertifiedProposal(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes, unicityCertificate api.HexBytes) (bool, error)
+		FinalizeCertifiedProposal(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes, unicityCertificate, partitionView api.HexBytes) (bool, error)
 	}
 
 	DurableProposalLoader interface {
@@ -912,7 +912,7 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 				recovered, err := finalizer.FinalizeCertifiedProposal(ctx,
 					api.NewBigInt(new(big.Int).SetUint64(expectedRound)),
 					api.HexBytes(append([]byte(nil), uc.InputRecord.Hash...)),
-					api.NewHexBytes(ucCbor),
+					api.NewHexBytes(ucCbor), c.stagedPartitionView(ucCbor),
 				)
 				if err != nil {
 					c.logger.WithContext(ctx).Error("Failed to finalize durable proposal",
@@ -993,11 +993,7 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 		return fmt.Errorf("failed to encode unicity certificate: %w", err)
 	}
 	c.proposedBlock.UnicityCertificate = api.NewHexBytes(ucCbor)
-	// Persist the view only when it was received for exactly these UC bytes.
-	c.proposedBlock.PartitionView = nil
-	if view, ok := c.proofStaging.Get(sha256.Sum256(ucCbor)); ok {
-		c.proposedBlock.PartitionView = api.NewHexBytes(view)
-	}
+	c.proposedBlock.PartitionView = c.stagedPartitionView(ucCbor)
 
 	if c.resumedDurableProposal {
 		finalizer, ok := c.roundManager.(DurableProposalFinalizer)
@@ -1008,7 +1004,7 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 		recovered, err := finalizer.FinalizeCertifiedProposal(ctx,
 			api.NewBigInt(new(big.Int).Set(c.proposedBlock.Index.Int)),
 			api.HexBytes(append([]byte(nil), uc.InputRecord.Hash...)),
-			api.NewHexBytes(ucCbor),
+			api.NewHexBytes(ucCbor), c.proposedBlock.PartitionView,
 		)
 		if err != nil {
 			c.logger.WithContext(ctx).Error("Failed to finalize resumed durable proposal",
@@ -1625,12 +1621,18 @@ func (c *BFTClientImpl) finalizeDurableProposalFromUC(ctx context.Context, uc *t
 	recovered, err := finalizer.FinalizeCertifiedProposal(ctx,
 		api.NewBigIntFromUint64(uc.GetRoundNumber()),
 		api.HexBytes(append([]byte(nil), uc.InputRecord.Hash...)),
-		api.NewHexBytes(ucCbor),
+		api.NewHexBytes(ucCbor), c.stagedPartitionView(ucCbor),
 	)
 	if err != nil {
 		return false, err
 	}
 	return recovered, nil
+}
+
+// Only a view staged for these exact encoded certificate bytes can accompany it.
+func (c *BFTClientImpl) stagedPartitionView(uc []byte) api.HexBytes {
+	view, _ := c.proofStaging.Get(sha256.Sum256(uc))
+	return view
 }
 
 func (c *BFTClientImpl) abandonProposedBlockLocked(ctx context.Context, reason string) error {
