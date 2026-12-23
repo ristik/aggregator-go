@@ -538,11 +538,12 @@ func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, 
 
 	roundNumber := api.NewBigIntFromUint64(1)
 	var previousRoot api.HexBytes
+	var parentSnapshot smtbackend.Snapshot
 	if refusal == bft.ErrCertifiedStateMismatch {
 		// Shared storage has certified the predecessor but this manager is
 		// still on the empty tree. Its proposal's link will nevertheless be
 		// read from that newer stored row.
-		parentSnapshot, err := rm.smtBackend.CreateSnapshot(ctx)
+		parentSnapshot, err = rm.smtBackend.CreateSnapshot(ctx)
 		require.NoError(t, err)
 		parentRequest := testutil.CreateTestCertificationRequest(t, "certified_parent")
 		parentLeaf, err := materializeCommitmentLeaf(parentRequest, 1755000000)
@@ -550,7 +551,6 @@ func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, 
 		parentResult, err := parentSnapshot.AddLeavesClassified(ctx, []smtbackend.LeafInput{parentLeaf})
 		require.NoError(t, err)
 		require.NoError(t, parentResult.ValidateAllAccepted(1))
-		parentSnapshot.Discard(ctx)
 		previousRoot = parentResult.CandidateRoot
 		parent := models.NewBlock(roundNumber, "unicity", 0, "1.0", "test", previousRoot, nil, nil, 1755000000)
 		parent.Finalized = true
@@ -567,6 +567,14 @@ func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, 
 	result, err := snapshot.AddLeavesClassified(ctx, []smtbackend.LeafInput{leaf})
 	require.NoError(t, err)
 	require.NoError(t, result.ValidateAllAccepted(1))
+	if parentSnapshot != nil {
+		// The old round snapshot was created before the local backend caught
+		// up. Reading the live tree during proposal construction would now
+		// give the certified parent instead of the real snapshot base.
+		require.NoError(t, parentSnapshot.Commit(ctx, smtbackend.CommitMetadata{
+			BlockNumber: api.NewBigIntFromUint64(1), RootHash: previousRoot,
+		}))
+	}
 
 	require.NoError(t, rm.StartNewRoundWithSnapshot(
 		ctx,

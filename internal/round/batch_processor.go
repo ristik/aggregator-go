@@ -324,9 +324,27 @@ func (rm *RoundManager) ensureDurableProposal(ctx context.Context, round *Round,
 	if err != nil {
 		return err
 	}
-	if err := rm.storeProposedBlockAndRecords(ctx, block, records); err != nil {
+	if err := rm.storeProposedBlockAndRecords(ctx, block, records, false); err != nil {
 		if !errors.Is(err, interfaces.ErrDuplicateKey) {
 			return fmt.Errorf("failed to store durable proposal: %w", err)
+		}
+		// In the direct BFT path the new round's reference time comes from
+		// the authenticated seal. A request at an older time can no longer
+		// certify this round, even if its previous submission was in flight.
+		if rm.config.Sharding.Mode == config.ShardingModeBFTShard || rm.config.Sharding.Mode == config.ShardingModeStandalone {
+			rm.roundMutex.RLock()
+			current := rm.currentRound == round
+			rm.roundMutex.RUnlock()
+			if !current {
+				return bft.ErrStaleCertificationRound
+			}
+			err := rm.storeProposedBlockAndRecords(ctx, block, records, true)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, interfaces.ErrDuplicateKey) {
+				return fmt.Errorf("failed to replace obsolete durable proposal: %w", err)
+			}
 		}
 		existing, err := rm.validateStoredDurableProposalBlock(ctx, block)
 		if err != nil {
@@ -690,11 +708,11 @@ func (rm *RoundManager) FinalizeBlock(ctx context.Context, block *models.Block) 
 	}
 	defer notifyOnce()
 	if existingBlock.Finalized {
-		localRoot, err := rm.smtBackend.RootHashRaw(ctx)
+		matches, err := rm.advanceMatchingFinalizedHeight(ctx, existingBlock)
 		if err != nil {
-			return fmt.Errorf("failed to validate local SMT root for finalized duplicate block %s: %w", block.Index.String(), err)
+			return fmt.Errorf("failed to reconcile finalized duplicate block %s: %w", block.Index.String(), err)
 		}
-		if bytes.Equal(localRoot, block.RootHash) {
+		if matches {
 			if publisher, ok := rm.smtBackend.(smtbackend.ProofViewPublisher); ok {
 				if err := publisher.RefreshPublishedProofView(ctx, block.RootHash); err != nil {
 					return fmt.Errorf("failed to refresh proof view for finalized duplicate block %s: %w", block.Index.String(), err)
@@ -1132,11 +1150,26 @@ func (rm *RoundManager) storeProposedBlockAndRecords(
 	ctx context.Context,
 	block *models.Block,
 	records []*models.AggregatorRecord,
+	replaceOlder bool,
 ) error {
 	block.Finalized = false
 	block.Status = models.FinalityStatusProposed
 
 	return rm.storage.WithTransaction(ctx, func(txCtx context.Context) error {
+		if replaceOlder {
+			old, err := getBlockAnyFinalization(txCtx, rm.storage, block.Index)
+			if err != nil {
+				return err
+			}
+			if old != nil && !old.Finalized && old.Status == models.FinalityStatusProposed &&
+				len(old.UnicityCertificate) == 0 && old.ReferenceTime < block.ReferenceTime {
+				// Replace atomically with deletion of the exact old proposal's
+				// records. A finality or identity change conflicts or refuses.
+				if err := rm.abandonDurableProposal(txCtx, old); err != nil {
+					return err
+				}
+			}
+		}
 		if err := rm.storage.BlockStorage().Store(txCtx, block); err != nil {
 			return fmt.Errorf("failed to store proposed block: %w", err)
 		}

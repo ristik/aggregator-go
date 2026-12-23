@@ -112,9 +112,12 @@ func (bb *BlockBSON) FromBSON() (*Block, error) {
 		return nil, fmt.Errorf("failed to parse rootHash: %w", err)
 	}
 
-	proposalBaseRoot, err := api.NewHexBytesFromString(bb.ProposalBaseRoot)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse proposalBaseRoot: %w", err)
+	var proposalBaseRoot api.HexBytes
+	if bb.ProposalBaseRoot != "" {
+		proposalBaseRoot, err = api.NewHexBytesFromString(bb.ProposalBaseRoot)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse proposalBaseRoot: %w", err)
+		}
 	}
 
 	previousBlockHash, err := api.NewHexBytesFromString(bb.PreviousBlockHash)

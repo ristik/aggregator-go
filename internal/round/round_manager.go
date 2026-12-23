@@ -762,8 +762,8 @@ func (rm *RoundManager) StartNewRoundWithSnapshot(
 
 	rm.roundWG.Go(func() {
 		if err := rm.processRound(processCtx, round); err != nil {
-			if errors.Is(err, context.Canceled) {
-				rm.logger.WithContext(roundCtx).Info("Round processing stopped due to shutdown",
+			if processCtx.Err() != nil || errors.Is(err, context.Canceled) {
+				rm.logger.WithContext(roundCtx).Info("Round processing stopped after cancellation",
 					"roundNumber", roundNumber.String())
 				return
 			}
@@ -795,7 +795,10 @@ func (rm *RoundManager) StartNewRoundWithSnapshot(
 func (rm *RoundManager) startRoundProposalRetry(ctx context.Context, round *Round) {
 	rm.roundWG.Go(func() {
 		if err := rm.retryRoundProposal(ctx, round); err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, bft.ErrStaleCertificationRound) {
+			rm.roundMutex.RLock()
+			superseded := rm.currentRound != round
+			rm.roundMutex.RUnlock()
+			if superseded || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, bft.ErrStaleCertificationRound) {
 				rm.logger.WithContext(ctx).Info("Round proposal retry stopped",
 					"error", err.Error())
 				return
