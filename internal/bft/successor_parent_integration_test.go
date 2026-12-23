@@ -34,17 +34,20 @@ func (rm *successorRoundManager) StartNewRound(ctx context.Context, number *api.
 func TestInitializationChecksDurableSuccessorBase(t *testing.T) {
 	const ref = uint64(1755000000)
 	for _, tc := range []struct {
-		name       string
-		wrongLink  bool
-		wrongBase  bool
-		legacy     bool
-		genesis    bool
-		wantResume bool
+		name         string
+		wrongLink    bool
+		wrongBase    bool
+		legacy       bool
+		noProposalID bool
+		genesis      bool
+		wantResume   bool
 	}{
 		{name: "wrong parent", wrongLink: true},
 		{name: "correct link cannot hide wrong snapshot", wrongBase: true},
 		{name: "legacy correct link cannot hide wrong snapshot", wrongBase: true, legacy: true},
 		{name: "legacy valid successor", legacy: true, wantResume: true},
+		{name: "legacy valid successor without proposal ID", legacy: true, noProposalID: true, wantResume: true},
+		{name: "legacy wrong base without proposal ID", legacy: true, noProposalID: true, wrongBase: true},
 		{name: "valid successor", wantResume: true},
 		{name: "genesis", genesis: true, wantResume: true},
 	} {
@@ -123,7 +126,9 @@ func TestInitializationChecksDurableSuccessorBase(t *testing.T) {
 			}
 			block := models.NewBlock(api.NewBigIntFromUint64(height+1), "unicity", 0, "1.0", "test", applied.CandidateRoot, prev, nil, ref)
 			block.Status = models.FinalityStatusProposed
-			block.ProposalID = "stored-successor"
+			if !tc.noProposalID {
+				block.ProposalID = "stored-successor"
+			}
 			if !tc.legacy {
 				block.ProposalBaseRoot = base
 			}
