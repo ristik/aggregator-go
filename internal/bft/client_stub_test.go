@@ -126,9 +126,12 @@ func (m *stubRoundManager) FinalizeCertifiedProposal(_ context.Context, blockNum
 	return m.durableRecovered, m.durableRecoveryErr
 }
 
-func (m *stubRoundManager) LoadDurableProposal(_ context.Context, blockNumber *api.BigInt) (*models.Block, bool, error) {
+func (m *stubRoundManager) LoadDurableProposal(_ context.Context, blockNumber *api.BigInt, includeFinalized bool) (*models.Block, bool, error) {
 	m.durableLoadCallCnt++
 	m.durableLoadBlock = api.NewBigInt(new(big.Int).Set(blockNumber.Int))
+	if m.durableLoadedBlock != nil && m.durableLoadedBlock.Finalized && !includeFinalized {
+		return nil, false, nil
+	}
 	return m.durableLoadedBlock, m.durableLoadFound, nil
 }
 
@@ -1355,9 +1358,12 @@ func (d *durableByRound) FinalizeCertifiedProposal(ctx context.Context, blockNum
 	return recovered, err
 }
 
-func (d *durableByRound) LoadDurableProposal(_ context.Context, blockNumber *api.BigInt) (*models.Block, bool, error) {
+func (d *durableByRound) LoadDurableProposal(_ context.Context, blockNumber *api.BigInt, includeFinalized bool) (*models.Block, bool, error) {
 	d.loads = append(d.loads, blockNumber.Uint64())
 	b, ok := d.blocks[blockNumber.Uint64()]
+	if ok && b.Finalized && !includeFinalized {
+		return nil, false, nil
+	}
 	return b, ok, nil
 }
 
@@ -1373,6 +1379,12 @@ func TestBFTClientInitializationFinalizesCertifiedEmptyDurableProposal(t *testin
 		return models.NewBlock(api.NewBigIntFromUint64(round), "unicity", 0, "1.0", "mainnet", api.NewHexBytes(blockRoot), nil, nil, testSealTimestamp)
 	}
 
+	finalized := func(blockRoot []byte) *models.Block {
+		block := proposal(121, blockRoot)
+		block.Finalized, block.Status = true, models.FinalityStatusFinalized
+		return block
+	}
+
 	// The certificate is for round 121 with the unchanged root; the next round is 122.
 	tests := []struct {
 		name         string
@@ -1381,9 +1393,12 @@ func TestBFTClientInitializationFinalizesCertifiedEmptyDurableProposal(t *testin
 		wantFinalize bool
 	}{
 		{name: "certified empty proposal is finalized", committed: 120, durable: map[uint64]*models.Block{121: proposal(121, root)}, wantFinalize: true},
+		{name: "empty block already finalized elsewhere", committed: 120, durable: map[uint64]*models.Block{121: finalized(root)}, wantFinalize: true},
+		{name: "finalized block with another root is not accepted", committed: 120, durable: map[uint64]*models.Block{121: finalized(otherRoot)}},
 		{name: "proposal of another round is not finalized", committed: 120, durable: map[uint64]*models.Block{120: proposal(120, root), 122: proposal(122, root)}},
 		{name: "proposal with another root is not finalized", committed: 120, durable: map[uint64]*models.Block{121: proposal(121, otherRoot)}},
 		{name: "already committed round is not finalized again", committed: 121, durable: map[uint64]*models.Block{121: proposal(121, root)}},
+		{name: "newer local height is never rewound", committed: 122, durable: map[uint64]*models.Block{121: finalized(root)}},
 		{name: "no durable proposal", committed: 120},
 	}
 	for _, tc := range tests {
@@ -1410,6 +1425,7 @@ func TestBFTClientInitializationFinalizesCertifiedEmptyDurableProposal(t *testin
 				return
 			}
 			require.Zero(t, rm.durableRecoveryCallCnt, "a proposal that is not the certified one must not be finalized (err=%v)", err)
+			require.EqualValues(t, tc.committed, rm.committedBlock.Uint64())
 		})
 	}
 }

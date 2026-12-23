@@ -166,7 +166,7 @@ type (
 	}
 
 	DurableProposalLoader interface {
-		LoadDurableProposal(ctx context.Context, blockNumber *api.BigInt) (*models.Block, bool, error)
+		LoadDurableProposal(ctx context.Context, blockNumber *api.BigInt, includeFinalized bool) (*models.Block, bool, error)
 	}
 
 	DurableProposalValidator interface {
@@ -1551,6 +1551,7 @@ func (c *BFTClientImpl) finalizeCertifiedDurableProposalLocked(ctx context.Conte
 	if bytes.Equal(localRoot, uc.InputRecord.Hash) {
 		// An unchanged root is an empty round. It is already committed when the local block is that round or later; otherwise it is finalized only
 		// if the stored proposal is exactly the certified one: this round, this root.
+		// Another leader may have finalized that proposal after our local sync.
 		round := api.NewBigIntFromUint64(uc.GetRoundNumber())
 		if localBlockNumber != nil && localBlockNumber.Cmp(round.Int) >= 0 {
 			return false, nil
@@ -1559,7 +1560,7 @@ func (c *BFTClientImpl) finalizeCertifiedDurableProposalLocked(ctx context.Conte
 		if !ok {
 			return false, nil
 		}
-		block, found, err := loader.LoadDurableProposal(ctx, round)
+		block, found, err := loader.LoadDurableProposal(ctx, round, true)
 		if err != nil {
 			return false, fmt.Errorf("failed to load durable proposal for round %s: %w", round.String(), err)
 		}
@@ -1710,7 +1711,7 @@ func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNu
 	if !ok {
 		return false, nil
 	}
-	block, found, err := loader.LoadDurableProposal(ctx, roundNumber)
+	block, found, err := loader.LoadDurableProposal(ctx, roundNumber, false)
 	if err != nil {
 		return false, fmt.Errorf("failed to load durable proposal for round %s: %w", roundNumber.String(), err)
 	}

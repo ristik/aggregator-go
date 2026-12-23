@@ -609,7 +609,7 @@ func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, 
 	require.NoError(t, err)
 	require.Nil(t, visibleRecord)
 
-	_, found, err := rm.LoadDurableProposal(ctx, roundNumber)
+	_, found, err := rm.LoadDurableProposal(ctx, roundNumber, false)
 	require.NoError(t, err)
 	require.False(t, found)
 }
@@ -700,7 +700,7 @@ func TestStartNewRoundRetriesEqualFinalizingRoundProposal(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(recorder.snapshot()) == 2
 	}, time.Second, 10*time.Millisecond)
-	loaded, found, err := rm.LoadDurableProposal(ctx, api.NewBigIntFromUint64(7))
+	loaded, found, err := rm.LoadDurableProposal(ctx, api.NewBigIntFromUint64(7), false)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, snapshot.BaseRoot(), []byte(loaded.ProposalBaseRoot))
