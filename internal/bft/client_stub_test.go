@@ -1278,6 +1278,22 @@ func TestBFTClientInitializationAfterEmptyRecoveryResumesStoredSuccessor(t *test
 		require.Empty(t, rm.startedRounds, "no fresh round over a stored proposal")
 	})
 
+	t.Run("successor built on another base is abandoned after empty recovery", func(t *testing.T) {
+		successor := stored(122, bytes.Repeat([]byte{0x30}, api.SiblingSize))
+		successor.ProposalBaseRoot = bytes.Repeat([]byte{0x20}, api.SiblingSize)
+		client, rm := newClient(map[uint64]*models.Block{
+			121: stored(121, root),
+			122: successor,
+		})
+		require.NoError(t, client.handleUnicityCertificate(t.Context(), uc, tr))
+		require.Equal(t, 1, rm.durableRecoveryCallCnt)
+		require.Equal(t, 1, rm.durableAbandonCallCnt)
+		require.EqualValues(t, 122, rm.durableAbandonBlock.Uint64())
+		require.Len(t, rm.startedRounds, 1)
+		require.EqualValues(t, 122, rm.startedRounds[0].Uint64())
+		require.Nil(t, client.proposedBlock)
+	})
+
 	t.Run("no stored successor starts one fresh round", func(t *testing.T) {
 		client, rm := newClient(map[uint64]*models.Block{121: stored(121, root)})
 		require.NoError(t, client.handleUnicityCertificate(t.Context(), uc, tr))
