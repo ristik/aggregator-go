@@ -742,16 +742,7 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			c.logger.WithContext(ctx).Info("Durable proposal finalized from initialization UC",
 				"ucRound", uc.GetRoundNumber(),
 				"nextRoundNumber", nextRoundNumber.String())
-			err := c.roundManager.StartNewRound(ctx, api.NewBigInt(nextRoundNumber), referenceTimeFromUC(uc))
-			if err != nil {
-				c.logger.WithContext(ctx).Error("Failed to start first round after durable proposal recovery",
-					"nextRoundNumber", nextRoundNumber.String(),
-					"error", err.Error())
-				rollbackInitialization()
-				return err
-			}
-			completeInitialization()
-			return nil
+			// Continue to the stored-successor check after recovery.
 		}
 		resumed, err := c.resumeDurableProposalLocked(ctx, api.NewBigInt(nextRoundNumber))
 		if err != nil {
@@ -1238,7 +1229,24 @@ func (c *BFTClientImpl) finalizeCertifiedDurableProposalLocked(ctx context.Conte
 		return false, nil
 	}
 	if bytes.Equal(localRoot, uc.InputRecord.Hash) {
-		return false, nil
+		// #29 on integration: the same root can certify a new empty block.
+		// Recover only the exact proposed round/root, and never re-finalize an
+		// already committed round.
+		round := api.NewBigIntFromUint64(uc.GetRoundNumber())
+		if localBlockNumber != nil && localBlockNumber.Cmp(round.Int) >= 0 {
+			return false, nil
+		}
+		loader, ok := c.roundManager.(DurableProposalLoader)
+		if !ok {
+			return false, nil
+		}
+		block, found, err := loader.LoadDurableProposal(ctx, round)
+		if err != nil {
+			return false, fmt.Errorf("failed to load durable proposal for round %s: %w", round.String(), err)
+		}
+		if !found || block == nil || block.Index.Cmp(round.Int) != 0 || !bytes.Equal(block.RootHash, uc.InputRecord.Hash) {
+			return false, nil
+		}
 	}
 	finalizer, ok := c.roundManager.(DurableProposalFinalizer)
 	if !ok {
