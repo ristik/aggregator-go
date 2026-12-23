@@ -198,17 +198,21 @@ func (rm *RoundManager) advanceMatchingFinalizedHeight(ctx context.Context, bloc
 	return true, nil
 }
 
-// LoadDurableProposal returns a stored uncertified proposal for the requested
-// round, if one exists.
-func (rm *RoundManager) LoadDurableProposal(ctx context.Context, blockNumber *api.BigInt) (*models.Block, bool, error) {
+// LoadDurableProposal returns a proposed row for the requested round. During
+// certificate recovery, includeFinalized also allows an already finalized row
+// to reconcile the local committed height.
+func (rm *RoundManager) LoadDurableProposal(ctx context.Context, blockNumber *api.BigInt, includeFinalized bool) (*models.Block, bool, error) {
 	block, err := getBlockAnyFinalization(ctx, rm.storage, blockNumber)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to load durable proposal block %s: %w", blockNumber.String(), err)
 	}
-	if block == nil || block.Finalized || block.Status != models.FinalityStatusProposed {
+	if block == nil {
 		return nil, false, nil
 	}
-	return block, true, nil
+	if (block.Finalized && includeFinalized) || (!block.Finalized && block.Status == models.FinalityStatusProposed) {
+		return block, true, nil
+	}
+	return nil, false, nil
 }
 
 // ValidateDurableProposal checks a legacy proposal against the authenticated base

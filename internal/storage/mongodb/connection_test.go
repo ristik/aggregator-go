@@ -12,6 +12,7 @@ import (
 	mongoContainer "github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/event"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
@@ -115,7 +116,7 @@ func TestMongoWriteConcern(t *testing.T) {
 	})
 }
 
-func setupTransactionTestDB(t *testing.T) (*mongo.Client, *mongo.Database, func()) {
+func setupTransactionTestDB(t *testing.T, opts ...*options.ClientOptions) (*mongo.Client, *mongo.Database, func()) {
 	ctx := context.Background()
 
 	container, err := mongoContainer.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
@@ -129,7 +130,7 @@ func setupTransactionTestDB(t *testing.T) (*mongo.Client, *mongo.Database, func(
 	mongoURI += "&directConnection=true"
 
 	clientOpts := options.Client().ApplyURI(mongoURI).SetConnectTimeout(10 * time.Second)
-	client, err := mongo.Connect(ctx, clientOpts)
+	client, err := mongo.Connect(ctx, append([]*options.ClientOptions{clientOpts}, opts...)...)
 	require.NoError(t, err)
 	require.NoError(t, client.Ping(ctx, nil))
 
@@ -352,7 +353,24 @@ func TestWithTransaction_TransientError_Retries(t *testing.T) {
 // A cancelled writer must release its transaction's locks so a successor
 // can store the replacement immediately.
 func TestWithTransactionCanceledWriterReleasesLocks(t *testing.T) {
-	client, db, cleanup := setupTransactionTestDB(t)
+	// The driver's abort operation can return nil even if cleanup failed,
+	// and the lock may disappear for other reasons. Observe the actual abort
+	// with its context and require the server to acknowledge it.
+	var boundedAbort, successfulAbort atomic.Bool
+	monitor := &event.CommandMonitor{
+		Started: func(ctx context.Context, evt *event.CommandStartedEvent) {
+			if evt.CommandName == "abortTransaction" {
+				deadline, hasDeadline := ctx.Deadline()
+				boundedAbort.Store(ctx.Err() == nil && hasDeadline && time.Until(deadline) <= 2*time.Second)
+			}
+		},
+		Succeeded: func(_ context.Context, evt *event.CommandSucceededEvent) {
+			if evt.CommandName == "abortTransaction" {
+				successfulAbort.Store(true)
+			}
+		},
+	}
+	client, db, cleanup := setupTransactionTestDB(t, options.Client().SetMonitor(monitor))
 	if cleanup == nil {
 		return
 	}
@@ -373,6 +391,8 @@ func TestWithTransactionCanceledWriterReleasesLocks(t *testing.T) {
 		return txCtx.Err()
 	})
 	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, boundedAbort.Load(), "abort must use a live independently bounded context")
+	require.True(t, successfulAbort.Load(), "server must acknowledge the abort before the writer returns")
 	attempts := 0
 	require.NoError(t, storage.WithTransaction(ctx, func(txCtx context.Context) error {
 		attempts++
