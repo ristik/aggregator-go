@@ -137,7 +137,7 @@ func TestInitializationChecksDurableSuccessorBase(t *testing.T) {
 			require.NoError(t, storage.BlockStorage().Store(ctx, block))
 			require.NoError(t, storage.AggregatorRecordStorage().Store(ctx, record))
 			// Check the stored metadata as the production loader sees it.
-			loaded, found, err := rm.LoadDurableProposal(ctx, block.Index)
+			loaded, found, err := rm.LoadDurableProposal(ctx, block.Index, false)
 			require.NoError(t, err)
 			require.True(t, found)
 			require.True(t, bytes.Equal(block.ProposalBaseRoot, loaded.ProposalBaseRoot))
@@ -160,7 +160,7 @@ func TestInitializationChecksDurableSuccessorBase(t *testing.T) {
 			require.Empty(t, requests, "an obsolete successor must never be signed and submitted")
 			require.Len(t, manager.started, 1)
 			require.Equal(t, block.Index, manager.started[0])
-			_, found, err = rm.LoadDurableProposal(ctx, block.Index)
+			_, found, err = rm.LoadDurableProposal(ctx, block.Index, false)
 			require.NoError(t, err)
 			require.False(t, found)
 			// The same unique index can now hold the new proposal, and a delayed
@@ -180,7 +180,7 @@ func TestInitializationChecksDurableSuccessorBase(t *testing.T) {
 			record.ProposalID = replacement.ProposalID
 			require.NoError(t, storage.AggregatorRecordStorage().Store(ctx, record))
 			require.ErrorContains(t, rm.AbandonDurableProposal(ctx, block), "identity")
-			loaded, found, err = rm.LoadDurableProposal(ctx, block.Index)
+			loaded, found, err = rm.LoadDurableProposal(ctx, block.Index, false)
 			require.NoError(t, err)
 			require.True(t, found)
 			require.Equal(t, replacement.ProposalID, loaded.ProposalID)
@@ -192,4 +192,48 @@ func TestInitializationChecksDurableSuccessorBase(t *testing.T) {
 			require.NoError(t, proof.Verify(key, value, replacement.RootHash, api.SHA256))
 		})
 	}
+}
+
+// The other node finalizes empty round 2 after this node synchronized to round 1 and before its first certificate.
+func TestInitializationWithEmptyRoundFinalizedElsewhere(t *testing.T) {
+	const ref = uint64(1755000000)
+	ctx := t.Context()
+	cfg := config.Config{
+		Database:   config.DatabaseConfig{Database: "test_review_init"},
+		Processing: config.ProcessingConfig{CollectPhaseDuration: time.Hour, CommitmentStreamBufferSize: 16, MaxCommitmentsPerRound: 1000},
+		Sharding:   config.ShardingConfig{Mode: config.ShardingModeBFTShard},
+	}
+	storage := testutil.SetupTestStorage(t, cfg)
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	rm, err := round.NewRoundManager(ctx, &cfg, log, storage.CommitmentQueue(), storage, nil, state.NewSyncStateTracker(), nil, events.NewEventBus(log),
+		smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits)), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rm.Stop(context.Background()) })
+	root, _, err := rm.CommittedRoot(ctx)
+	require.NoError(t, err)
+	b1 := models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test", root, nil, nil, ref)
+	b1.Status, b1.ProposalID = models.FinalityStatusProposed, "p1"
+	require.NoError(t, storage.BlockStorage().Store(ctx, b1))
+	ok, err := rm.FinalizeCertifiedProposal(ctx, b1.Index, b1.RootHash, []byte{1}, nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	b2 := models.NewBlock(api.NewBigIntFromUint64(2), "unicity", 0, "1.0", "test", root, root, []byte{2}, ref)
+	b2.Status, b2.Finalized, b2.ProposalID = models.FinalityStatusFinalized, true, "p2"
+	require.NoError(t, storage.BlockStorage().Store(ctx, b2))
+	// The finalized row is only eligible during certificate recovery, never
+	// when looking for an uncertified successor to resume.
+	_, found, err := rm.LoadDurableProposal(ctx, b2.Index, false)
+	require.NoError(t, err)
+	require.False(t, found)
+	_, err = bft.InitializeWithCapturedRequests(t, log, rm, 2, 3, root)
+	require.NoError(t, err)
+	heldRoot, n, err := rm.CommittedRoot(ctx)
+	require.NoError(t, err)
+	require.Equal(t, root, heldRoot)
+	require.EqualValues(t, 2, n.Uint64(), "local height stays behind the certificate; round 3 will be refused")
+	stored, err := storage.BlockStorage().GetByNumber(ctx, b2.Index)
+	require.NoError(t, err)
+	require.True(t, stored.Finalized)
+	require.Equal(t, b2.UnicityCertificate, stored.UnicityCertificate)
 }
