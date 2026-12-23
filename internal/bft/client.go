@@ -1786,7 +1786,7 @@ func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *mod
 	}
 
 	roundNumber := block.Index.Uint64()
-	inputRecord, err := c.buildCertificationInputRecord(luc, block.RootHash, roundNumber, block.ReferenceTime)
+	inputRecord, err := c.buildCertificationInputRecord(luc, bytes.Clone(block.RootHash), roundNumber, block.ReferenceTime)
 	if err != nil {
 		return err
 	}
