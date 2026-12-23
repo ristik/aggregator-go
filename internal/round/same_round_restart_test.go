@@ -101,7 +101,7 @@ func TestSameRoundRestartWhileProposalStoredUnsent(t *testing.T) {
 			old := requireProposalAtBoundary(t, c.entered, fatal)
 			require.Equal(t, t1, old.ReferenceTime)
 			// The first row exists but the UC handler has not let it sign.
-			stored, found, err := rm.LoadDurableProposal(t.Context(), number)
+			stored, found, err := rm.LoadDurableProposal(t.Context(), number, false)
 			require.NoError(t, err)
 			require.True(t, found)
 			require.Equal(t, old.ProposalID, stored.ProposalID)
