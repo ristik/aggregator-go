@@ -532,6 +532,29 @@ func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, 
 		rm.roundWG.Wait()
 	}()
 
+	roundNumber := api.NewBigIntFromUint64(1)
+	var previousRoot api.HexBytes
+	if refusal == bft.ErrCertifiedStateMismatch {
+		// Shared storage has certified the predecessor but this manager is
+		// still on the empty tree. Its proposal's link will nevertheless be
+		// read from that newer stored row.
+		parentSnapshot, err := rm.smtBackend.CreateSnapshot(ctx)
+		require.NoError(t, err)
+		parentRequest := testutil.CreateTestCertificationRequest(t, "certified_parent")
+		parentLeaf, err := materializeCommitmentLeaf(parentRequest, 1755000000)
+		require.NoError(t, err)
+		parentResult, err := parentSnapshot.AddLeavesClassified(ctx, []smtbackend.LeafInput{parentLeaf})
+		require.NoError(t, err)
+		require.NoError(t, parentResult.ValidateAllAccepted(1))
+		parentSnapshot.Discard(ctx)
+		previousRoot = parentResult.CandidateRoot
+		parent := models.NewBlock(roundNumber, "unicity", 0, "1.0", "test", previousRoot, nil, nil, 1755000000)
+		parent.Finalized = true
+		parent.Status = models.FinalityStatusFinalized
+		require.NoError(t, storage.BlockStorage().Store(ctx, parent))
+		roundNumber = api.NewBigIntFromUint64(2)
+	}
+
 	commitment := testutil.CreateTestCertificationRequest(t, "stale_durable_proposal")
 	leaf, err := materializeCommitmentLeaf(commitment, 1755000000)
 	require.NoError(t, err)
@@ -543,7 +566,7 @@ func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, 
 
 	require.NoError(t, rm.StartNewRoundWithSnapshot(
 		ctx,
-		api.NewBigInt(big.NewInt(1)), 1755000000,
+		roundNumber, 1755000000,
 		snapshot,
 		[]*models.CertificationRequest{commitment},
 		[]smtbackend.LeafInput{leaf},
@@ -557,16 +580,24 @@ func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, 
 		t.Fatal("expected stale BFT client to be called")
 	}
 	require.Eventually(t, func() bool {
-		block, err := getBlockAnyFinalization(ctx, storage, api.NewBigInt(big.NewInt(1)))
+		block, err := getBlockAnyFinalization(ctx, storage, roundNumber)
 		require.NoError(t, err)
 		return block != nil && block.Status == models.FinalityStatusAbandoned
 	}, 2*time.Second, 10*time.Millisecond)
 
+	abandoned, err := getBlockAnyFinalization(ctx, storage, roundNumber)
+	require.NoError(t, err)
+	require.NotNil(t, abandoned)
+	require.Equal(t, snapshot.BaseRoot(), []byte(abandoned.ProposalBaseRoot))
+	if refusal == bft.ErrCertifiedStateMismatch {
+		require.Equal(t, previousRoot, abandoned.PreviousBlockHash)
+		require.False(t, bytes.Equal(abandoned.PreviousBlockHash, abandoned.ProposalBaseRoot))
+	}
 	visibleRecord, err := storage.AggregatorRecordStorage().GetByStateID(ctx, commitment.StateID)
 	require.NoError(t, err)
 	require.Nil(t, visibleRecord)
 
-	_, found, err := rm.LoadDurableProposal(ctx, api.NewBigInt(big.NewInt(1)))
+	_, found, err := rm.LoadDurableProposal(ctx, roundNumber)
 	require.NoError(t, err)
 	require.False(t, found)
 }

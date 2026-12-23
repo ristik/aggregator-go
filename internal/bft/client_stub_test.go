@@ -393,6 +393,27 @@ func TestBFTClientResumedDurableProposalFinalizesWithoutActiveRound(t *testing.T
 	require.False(t, client.resumedDurableProposal)
 }
 
+func TestBFTClientInitializationPreservesProposalWhileLocalStateBehind(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	root := bytes.Repeat([]byte{0x21}, api.SiblingSize)
+	proposal := models.NewBlock(api.NewBigIntFromUint64(7), "unicity", 0, "1.0", "test",
+		bytes.Repeat([]byte{0x31}, api.SiblingSize), root, nil, testSealTimestamp)
+	proposal.ProposalBaseRoot = root
+	rm := &stubRoundManager{
+		committedRoot: root, committedBlock: api.NewBigIntFromUint64(5), // same root, earlier empty round
+		durableLoadedBlock: proposal, durableLoadFound: true,
+	}
+	client := &BFTClientImpl{logger: log, roundManager: rm}
+	client.status.Store(initializing)
+	err = client.handleUnicityCertificate(t.Context(), testUnicityCertificate(6, 12, root, nil),
+		&certification.TechnicalRecord{Round: 7, Epoch: 1})
+	require.ErrorIs(t, err, ErrCertifiedStateMismatch)
+	require.Zero(t, rm.durableAbandonCallCnt, "a valid proposal may have already been submitted by its previous leader")
+	require.Empty(t, rm.startedRounds)
+	require.Nil(t, client.proposedBlock)
+}
+
 func TestBFTClientInitializationResendsDurableProposal(t *testing.T) {
 	log, err := logger.New("warn", "json", "", false)
 	require.NoError(t, err)
