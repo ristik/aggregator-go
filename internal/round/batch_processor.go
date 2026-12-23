@@ -106,10 +106,7 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 		"roundNumber", round.Number.String(),
 		"previousState", round.State.String())
 	round.State = RoundStateFinalizing
-	var baseRoot api.HexBytes
-	if round.Snapshot != nil {
-		baseRoot = round.Snapshot.BaseRoot()
-	}
+	baseRoot := round.proposalBaseRoot
 	rm.roundMutex.Unlock()
 
 	rm.logger.WithContext(ctx).Info("Creating block proposal",
@@ -145,6 +142,9 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 
 	switch rm.config.Sharding.Mode {
 	case config.ShardingModeStandalone, config.ShardingModeBFTShard:
+		if len(baseRoot) != api.SiblingSize {
+			return fmt.Errorf("round %s has no snapshot base root", blockNumber.String())
+		}
 		block := models.NewBlock(
 			blockNumber,
 			rm.config.Chain.ID,

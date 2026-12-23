@@ -90,6 +90,8 @@ type Round struct {
 	// round's proposed aggregator records before the certification request.
 	ProposalRecordsStaged bool
 	ProposalID            string
+	// Retain the immutable snapshot base even if a failed submission releases the snapshot.
+	proposalBaseRoot api.HexBytes
 	// Timing metrics for this round
 	ProcessingTime     time.Duration
 	ProposalTime       time.Time     // When block was proposed to BFT
@@ -748,6 +750,7 @@ func (rm *RoundManager) StartNewRoundWithSnapshot(
 		PreCollected:          preCollected,
 		ProposalRecordsStaged: proposalRecordsStaged,
 		ProposalID:            proposalID,
+		proposalBaseRoot:      snapshot.BaseRoot(),
 	}
 	rm.currentRound = round
 
