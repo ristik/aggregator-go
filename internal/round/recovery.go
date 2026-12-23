@@ -175,6 +175,45 @@ func (rm *RoundManager) LoadDurableProposal(ctx context.Context, blockNumber *ap
 	return block, true, nil
 }
 
+// ValidateDurableProposal checks a legacy proposal against the authenticated base
+// root. Reconstruct only its stored leaves, never the entire tree or history.
+func (rm *RoundManager) ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte) (bool, error) {
+	records, err := loadAggregatorRecordsForBlockAnyFinalization(ctx, rm.storage, block)
+	if err != nil {
+		return false, err
+	}
+	_, leaves, err := stateIDsAndLeavesFromAggregatorRecords(records)
+	if err != nil {
+		return false, err
+	}
+	for _, record := range records {
+		if record.ReferenceTime != block.ReferenceTime {
+			return false, nil
+		}
+	}
+	rm.finalizationMu.RLock()
+	defer rm.finalizationMu.RUnlock()
+	snapshot, err := rm.smtBackend.CreateSnapshot(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer snapshot.Discard(ctx)
+	if !bytes.Equal(snapshot.BaseRoot(), baseRoot) {
+		return false, fmt.Errorf("committed state changed while checking durable proposal %s", block.Index.String())
+	}
+	if len(leaves) == 0 {
+		return bytes.Equal(baseRoot, block.RootHash), nil
+	}
+	result, err := snapshot.AddLeavesClassified(ctx, leaves)
+	if err != nil {
+		return false, err
+	}
+	if err := result.ValidateAllAccepted(len(leaves)); err != nil {
+		return false, nil
+	}
+	return bytes.Equal(result.CandidateRoot, block.RootHash), nil
+}
+
 type aggregatorRecordAnyFinalizationStorage interface {
 	GetByStateIDAnyFinalization(ctx context.Context, stateID api.StateID) (*models.AggregatorRecord, error)
 	GetByBlockNumberAnyFinalization(ctx context.Context, blockNumber *api.BigInt) ([]*models.AggregatorRecord, error)
@@ -215,20 +254,20 @@ type blockStatusUpdater interface {
 }
 
 // AbandonDurableProposal removes an uncertified proposed block from the retry path.
-func (rm *RoundManager) AbandonDurableProposal(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes) error {
-	block, err := getBlockAnyFinalization(ctx, rm.storage, blockNumber)
-	if err != nil {
-		return fmt.Errorf("failed to load durable proposal block %s: %w", blockNumber.String(), err)
-	}
-	if block == nil || block.Finalized || block.Status != models.FinalityStatusProposed {
-		return nil
-	}
-	if !bytes.Equal(block.RootHash, rootHash) {
-		return fmt.Errorf("refusing to abandon durable proposal %s: stored root %s does not match expected root %s",
-			block.Index.String(), block.RootHash.String(), rootHash.String())
-	}
-
+func (rm *RoundManager) AbandonDurableProposal(ctx context.Context, proposal *models.Block) error {
 	return rm.storage.WithTransaction(ctx, func(txCtx context.Context) error {
+		// Read finality inside the transaction that removes the records. A
+		// concurrently finalized proposal must retain its records.
+		block, err := getBlockAnyFinalization(txCtx, rm.storage, proposal.Index)
+		if err != nil {
+			return fmt.Errorf("failed to load durable proposal block %s: %w", proposal.Index.String(), err)
+		}
+		if block == nil || block.Finalized || block.Status != models.FinalityStatusProposed {
+			return nil
+		}
+		if !bytes.Equal(block.RootHash, proposal.RootHash) || block.ProposalID != proposal.ProposalID {
+			return fmt.Errorf("refusing to abandon durable proposal %s: stored proposal identity or root differs", block.Index.String())
+		}
 		if updater, ok := rm.storage.BlockStorage().(blockStatusUpdater); ok {
 			if err := updater.SetStatus(txCtx, block.Index, models.FinalityStatusAbandoned); err != nil {
 				return err
