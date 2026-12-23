@@ -66,7 +66,8 @@ func (c *recordingBFTClient) snapshot() []recordedBFTProposal {
 }
 
 type staleBFTClient struct {
-	called chan struct{}
+	called  chan struct{}
+	refusal error
 }
 
 func (c *staleBFTClient) Start(context.Context) error { return nil }
@@ -79,6 +80,9 @@ func (c *staleBFTClient) CertificationRequest(context.Context, *models.Block) er
 	select {
 	case c.called <- struct{}{}:
 	default:
+	}
+	if c.refusal != nil {
+		return c.refusal
 	}
 	return bft.ErrStaleCertificationRound
 }
@@ -486,6 +490,14 @@ func TestStartNewRoundWithSnapshotDoesNotReplayFinalizedRoundHistory(t *testing.
 }
 
 func TestStaleCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
+	testRefusedCertificationRequestAbandonsStoredDurableProposal(t, bft.ErrStaleCertificationRound)
+}
+
+func TestStateMismatchAbandonsStoredDurableProposal(t *testing.T) {
+	testRefusedCertificationRequestAbandonsStoredDurableProposal(t, bft.ErrCertifiedStateMismatch)
+}
+
+func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, refusal error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -517,7 +529,7 @@ func TestStaleCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	client := &staleBFTClient{called: make(chan struct{}, 1)}
+	client := &staleBFTClient{called: make(chan struct{}, 1), refusal: refusal}
 	rm.bftClient = client
 	defer func() {
 		cancel()

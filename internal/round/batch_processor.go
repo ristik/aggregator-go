@@ -106,6 +106,10 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 		"roundNumber", round.Number.String(),
 		"previousState", round.State.String())
 	round.State = RoundStateFinalizing
+	var baseRoot api.HexBytes
+	if round.Snapshot != nil {
+		baseRoot = round.Snapshot.BaseRoot()
+	}
 	rm.roundMutex.Unlock()
 
 	rm.logger.WithContext(ctx).Info("Creating block proposal",
@@ -153,6 +157,7 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 			round.ReferenceTime,
 		)
 		block.ProposalID = round.ProposalID
+		block.ProposalBaseRoot = baseRoot
 		if err := rm.ensureDurableProposal(ctx, round, block); err != nil {
 			return err
 		}
@@ -165,7 +170,7 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 		superseded := rm.currentRound != round
 		rm.roundMutex.RUnlock()
 		if superseded {
-			if err := rm.AbandonDurableProposal(ctx, block.Index, block.RootHash); err != nil {
+			if err := rm.AbandonDurableProposal(ctx, block); err != nil {
 				return fmt.Errorf("failed to abandon superseded durable proposal: %w", err)
 			}
 			return bft.ErrStaleCertificationRound
@@ -174,9 +179,9 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 			"blockNumber", blockNumber.String(),
 			"bftClientType", fmt.Sprintf("%T", rm.bftClient))
 		if err := rm.bftClient.CertificationRequest(ctx, block); err != nil {
-			if errors.Is(err, bft.ErrStaleCertificationRound) {
-				if abandonErr := rm.AbandonDurableProposal(ctx, block.Index, block.RootHash); abandonErr != nil {
-					return fmt.Errorf("failed to abandon stale durable proposal: %w", abandonErr)
+			if errors.Is(err, bft.ErrStaleCertificationRound) || errors.Is(err, bft.ErrCertifiedStateMismatch) {
+				if abandonErr := rm.AbandonDurableProposal(ctx, block); abandonErr != nil {
+					return fmt.Errorf("failed to abandon refused durable proposal: %w", abandonErr)
 				}
 			}
 			rm.logger.WithContext(ctx).Error("Failed to send certification request",
@@ -323,8 +328,14 @@ func (rm *RoundManager) ensureDurableProposal(ctx context.Context, round *Round,
 		if !errors.Is(err, interfaces.ErrDuplicateKey) {
 			return fmt.Errorf("failed to store durable proposal: %w", err)
 		}
-		if _, err := rm.validateStoredDurableProposalBlock(ctx, block); err != nil {
+		existing, err := rm.validateStoredDurableProposalBlock(ctx, block)
+		if err != nil {
 			return err
+		}
+		if existing.Status != models.FinalityStatusProposed || existing.ProposalID != block.ProposalID ||
+			existing.ReferenceTime != block.ReferenceTime || !bytes.Equal(existing.ProposalBaseRoot, block.ProposalBaseRoot) ||
+			!bytes.Equal(existing.PreviousBlockHash, block.PreviousBlockHash) {
+			return fmt.Errorf("stored block %s is not this proposal", block.Index.String())
 		}
 		rm.logger.WithContext(ctx).Info("Durable proposal already exists",
 			"blockNumber", block.Index.String())

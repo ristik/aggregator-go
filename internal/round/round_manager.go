@@ -1195,12 +1195,7 @@ func (rm *RoundManager) restoreSmtFromStorage(ctx context.Context) (*api.BigInt,
 		return nil, fmt.Errorf("failed to get SMT node count: %w", err)
 	}
 
-	if totalCount == 0 {
-		rm.logger.Info("No SMT nodes found in storage, starting with empty tree")
-		return nil, nil
-	}
-
-	rm.logger.Info("Found SMT nodes in storage, starting restoration", "totalNodes", totalCount)
+	rm.logger.Info("Restoring SMT nodes from storage", "totalNodes", totalCount)
 
 	snapshot, err := rm.smtBackend.CreateSnapshot(ctx)
 	if err != nil {
@@ -1212,7 +1207,7 @@ func (rm *RoundManager) restoreSmtFromStorage(ctx context.Context) (*api.BigInt,
 	offset := 0
 	restoredCount := 0
 
-	for {
+	for totalCount > 0 {
 		// Load chunk of nodes
 		nodes, err := rm.storage.SmtStorage().GetChunked(ctx, offset, chunkSize)
 		if err != nil {

@@ -132,10 +132,14 @@ func (m *stubRoundManager) LoadDurableProposal(_ context.Context, blockNumber *a
 	return m.durableLoadedBlock, m.durableLoadFound, nil
 }
 
-func (m *stubRoundManager) AbandonDurableProposal(_ context.Context, blockNumber *api.BigInt, rootHash api.HexBytes) error {
+func (m *stubRoundManager) ValidateDurableProposal(context.Context, *models.Block, []byte) (bool, error) {
+	return true, nil
+}
+
+func (m *stubRoundManager) AbandonDurableProposal(_ context.Context, block *models.Block) error {
 	m.durableAbandonCallCnt++
-	m.durableAbandonBlock = api.NewBigInt(new(big.Int).Set(blockNumber.Int))
-	m.durableAbandonRoot = append(api.HexBytes(nil), rootHash...)
+	m.durableAbandonBlock = api.NewBigInt(new(big.Int).Set(block.Index.Int))
+	m.durableAbandonRoot = append(api.HexBytes(nil), block.RootHash...)
 	return m.durableAbandonErr
 }
 
@@ -201,6 +205,23 @@ func TestBFTClientCertificationRequestRejectsLocalRootMismatch(t *testing.T) {
 	require.Empty(t, rm.finalizedBlocks)
 }
 
+func TestBFTClientCertificationRequestRejectsSnapshotBuiltBeforeCatchup(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	root := bytes.Repeat([]byte{0x21}, api.SiblingSize)
+	rm := &stubRoundManager{committedRoot: root, committedBlock: api.NewBigIntFromUint64(6)}
+	client := &BFTClientImpl{logger: log, roundManager: rm}
+	client.status.Store(normal)
+	client.nextExpectedRound.Store(7)
+	client.luc.Store(testUnicityCertificate(6, 12, root, nil))
+	block := models.NewBlock(api.NewBigIntFromUint64(7), "unicity", 0, "1.0", "test",
+		bytes.Repeat([]byte{0x31}, api.SiblingSize), root, nil, testSealTimestamp)
+	block.ProposalBaseRoot = bytes.Repeat([]byte{0x11}, api.SiblingSize)
+	require.ErrorIs(t, client.CertificationRequest(t.Context(), block), ErrCertifiedStateMismatch)
+	require.Nil(t, client.proposedBlock)
+	require.Nil(t, client.pending)
+}
+
 func TestBFTClientVerifyLocalRootExtendsLatestUCAllowsMatchingRoot(t *testing.T) {
 	root := bytes.Repeat([]byte{0x21}, api.SiblingSize)
 	client := &BFTClientImpl{
@@ -211,7 +232,8 @@ func TestBFTClientVerifyLocalRootExtendsLatestUCAllowsMatchingRoot(t *testing.T)
 	}
 	luc := testUnicityCertificate(6, 12, root, nil)
 
-	require.NoError(t, client.verifyLocalRootExtendsLatestUC(t.Context(), luc))
+	_, err := client.verifyLocalRootExtendsLatestUC(t.Context(), luc)
+	require.NoError(t, err)
 }
 
 func TestBFTClientVerifyLocalRootExtendsLatestUCAllowsGenesis(t *testing.T) {
@@ -222,7 +244,8 @@ func TestBFTClientVerifyLocalRootExtendsLatestUCAllowsGenesis(t *testing.T) {
 	}
 	luc := testUnicityCertificate(0, 12, nil, nil)
 
-	require.NoError(t, client.verifyLocalRootExtendsLatestUC(t.Context(), luc))
+	_, err := client.verifyLocalRootExtendsLatestUC(t.Context(), luc)
+	require.NoError(t, err)
 }
 
 func TestBFTClientCrashAfterProposalBeforeFinalizeWedgesWithoutDurableProposal(t *testing.T) {
@@ -1300,6 +1323,15 @@ type durableByRound struct {
 	*stubRoundManager
 	blocks map[uint64]*models.Block
 	loads  []uint64
+}
+
+func (d *durableByRound) FinalizeCertifiedProposal(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes, certificate, view api.HexBytes) (bool, error) {
+	recovered, err := d.stubRoundManager.FinalizeCertifiedProposal(ctx, blockNumber, rootHash, certificate, view)
+	if recovered && err == nil {
+		d.committedRoot = rootHash
+		d.committedBlock = blockNumber
+	}
+	return recovered, err
 }
 
 func (d *durableByRound) LoadDurableProposal(_ context.Context, blockNumber *api.BigInt) (*models.Block, bool, error) {
