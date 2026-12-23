@@ -657,10 +657,12 @@ func TestStartNewRoundRetriesEqualFinalizingRoundProposal(t *testing.T) {
 		State:              RoundStateFinalizing,
 		Commitments:        []*models.CertificationRequest{commitment},
 		Snapshot:           snapshot,
+		proposalBaseRoot:   snapshot.BaseRoot(),
 		PendingRootHash:    append(api.HexBytes(nil), rootHash...),
 		PendingLeaves:      []smtbackend.LeafInput{leaf},
 		PendingCommitments: []*models.CertificationRequest{commitment},
 		ProposalTime:       time.Now(),
+		ProposalID:         "retry-proposal",
 	}
 
 	require.NoError(t, rm.StartNewRound(ctx, api.NewBigInt(big.NewInt(7)), 1755000000))
@@ -674,6 +676,22 @@ func TestStartNewRoundRetriesEqualFinalizingRoundProposal(t *testing.T) {
 	require.EqualValues(t, 7, proposals[0].blockNumber)
 	require.True(t, bytes.Equal(rootHash, proposals[0].rootHash))
 	require.Same(t, snapshot, rm.currentRound.Snapshot)
+
+	// A send failure can discard the snapshot while retaining the exact
+	// durable candidate. The same-round retry must still carry its base root.
+	rm.roundWG.Wait()
+	rm.roundMutex.Lock()
+	rm.currentRound.Snapshot = nil
+	rm.roundMutex.Unlock()
+	snapshot.Discard(ctx)
+	require.NoError(t, rm.StartNewRound(ctx, api.NewBigInt(big.NewInt(7)), 1755000000))
+	require.Eventually(t, func() bool {
+		return len(recorder.snapshot()) == 2
+	}, time.Second, 10*time.Millisecond)
+	loaded, found, err := rm.LoadDurableProposal(ctx, api.NewBigIntFromUint64(7))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, snapshot.BaseRoot(), []byte(loaded.ProposalBaseRoot))
 }
 
 func TestProposeBlockLinksToLatestFinalizedBlockAcrossRoundGap(t *testing.T) {
@@ -722,10 +740,11 @@ func TestProposeBlockLinksToLatestFinalizedBlockAcrossRoundGap(t *testing.T) {
 
 	rootHash := api.HexBytes(bytes.Repeat([]byte{0x33}, 32))
 	round := &Round{
-		Number:     api.NewBigInt(big.NewInt(3)),
-		StartTime:  time.Now(),
-		State:      RoundStateProcessing,
-		ProposalID: "gap-proposal-3",
+		Number:           api.NewBigInt(big.NewInt(3)),
+		StartTime:        time.Now(),
+		State:            RoundStateProcessing,
+		ProposalID:       "gap-proposal-3",
+		proposalBaseRoot: threadSafeSMT.GetRootHashRaw(),
 	}
 	rm.currentRound = round
 	require.NoError(t, rm.proposeBlock(ctx, round, api.NewBigInt(big.NewInt(3)), rootHash))
