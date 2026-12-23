@@ -169,8 +169,12 @@ type (
 		LoadDurableProposal(ctx context.Context, blockNumber *api.BigInt) (*models.Block, bool, error)
 	}
 
+	DurableProposalValidator interface {
+		ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte) (bool, error)
+	}
+
 	DurableProposalAbandoner interface {
-		AbandonDurableProposal(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes) error
+		AbandonDurableProposal(ctx context.Context, block *models.Block) error
 	}
 
 	TrustBaseStore interface {
@@ -1645,7 +1649,7 @@ func (c *BFTClientImpl) abandonProposedBlockLocked(ctx context.Context, reason s
 		"rootHash", block.RootHash.String(),
 		"reason", reason)
 	if abandoner, ok := c.roundManager.(DurableProposalAbandoner); ok {
-		if err := abandoner.AbandonDurableProposal(ctx, block.Index, block.RootHash); err != nil {
+		if err := abandoner.AbandonDurableProposal(ctx, block); err != nil {
 			return fmt.Errorf("failed to abandon durable proposal %s: %w", block.Index.String(), err)
 		}
 	}
@@ -1720,36 +1724,79 @@ func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNu
 		return false, fmt.Errorf("durable proposal round mismatch: expected %s, got %s", roundNumber.String(), block.Index.String())
 	}
 
+	luc := c.luc.Load()
+	baseRoot, err := c.verifyLocalRootExtendsLatestUC(ctx, luc)
+	if err != nil {
+		// In HA a valid stored proposal may be waiting for this node's local
+		// backend to catch up. Do not abandon it solely because we are behind.
+		return false, err
+	}
+	valid := proposalExtendsCertifiedState(block, luc, baseRoot) && block.ReferenceTime == referenceTimeFromUC(luc)
+	if valid && len(block.ProposalBaseRoot) == 0 {
+		validator, ok := c.roundManager.(DurableProposalValidator)
+		if !ok {
+			return false, errors.New("cannot validate legacy durable proposal base")
+		}
+		valid, err = validator.ValidateDurableProposal(ctx, block, baseRoot)
+		if err != nil {
+			return false, fmt.Errorf("failed to validate durable proposal %s: %w", block.Index.String(), err)
+		}
+	}
+	if !valid {
+		abandoner, ok := c.roundManager.(DurableProposalAbandoner)
+		if !ok {
+			return false, errors.New("cannot abandon obsolete durable proposal")
+		}
+		if err := abandoner.AbandonDurableProposal(ctx, block); err != nil {
+			return false, fmt.Errorf("failed to abandon obsolete durable proposal %s: %w", block.Index.String(), err)
+		}
+		c.logger.WithContext(ctx).Warn("Abandoned durable proposal built on an obsolete certified state",
+			"blockNumber", block.Index.String())
+		return false, nil
+	}
+
 	c.logger.WithContext(ctx).Info("Resending durable proposal after BFT initialization",
 		"blockNumber", block.Index.String(),
 		"rootHash", block.RootHash.String())
 	c.proposedBlock = block
 	c.resumedDurableProposal = true
 	c.certRequestTime.Store(time.Now().UnixNano())
-	if err := c.sendCertificationRequest(ctx, block.RootHash.String(), block.Index.Uint64(), block.ReferenceTime); err != nil {
+	if err := c.sendCertificationRequest(ctx, block); err != nil {
 		metrics.BFTErrorsTotal.Inc()
 		return true, fmt.Errorf("failed to resend durable proposal %s: %w", block.Index.String(), err)
 	}
 	return true, nil
 }
 
-func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, rootHash string, roundNumber uint64, referenceTime uint64) error {
-	rootHashBytes, err := hex.DecodeString(rootHash)
-	if err != nil {
-		return fmt.Errorf("failed to decode root hash: %w", err)
+// proposalExtendsCertifiedState binds the stored block link and, for new proposals,
+// the actual snapshot base to the authenticated UC. Genesis uses an empty UC hash
+// instead of the local SMT's empty-tree root.
+func proposalExtendsCertifiedState(block *models.Block, luc *types.UnicityCertificate, baseRoot []byte) bool {
+	parentMatches := bytes.Equal(block.PreviousBlockHash, luc.InputRecord.Hash)
+	if luc.GetRoundNumber() == 0 && len(luc.InputRecord.Hash) == 0 {
+		parentMatches = len(block.PreviousBlockHash) == 0 || bytes.Equal(block.PreviousBlockHash, baseRoot)
 	}
+	return parentMatches && (len(block.ProposalBaseRoot) == 0 || bytes.Equal(block.ProposalBaseRoot, baseRoot))
+}
 
+func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *models.Block) error {
 	luc, err := c.waitForLatestUC(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to prepare certification request: %w", err)
 	}
 
-	inputRecord, err := c.buildCertificationInputRecord(luc, rootHashBytes, roundNumber, referenceTime)
+	roundNumber := block.Index.Uint64()
+	inputRecord, err := c.buildCertificationInputRecord(luc, bytes.Clone(block.RootHash), roundNumber, block.ReferenceTime)
 	if err != nil {
 		return err
 	}
-	if err := c.verifyLocalRootExtendsLatestUC(ctx, luc); err != nil {
+	baseRoot, err := c.verifyLocalRootExtendsLatestUC(ctx, luc)
+	if err != nil {
 		return err
+	}
+	if !proposalExtendsCertifiedState(block, luc, baseRoot) {
+		return fmt.Errorf("%w: proposal %s has parent %x and snapshot base %x, latest UC root %x",
+			ErrCertifiedStateMismatch, block.Index.String(), block.PreviousBlockHash, block.ProposalBaseRoot, luc.InputRecord.Hash)
 	}
 	c.mu.Lock()
 	bftNetwork := c.network
@@ -1859,30 +1906,22 @@ func (c *BFTClientImpl) buildCertificationInputRecord(luc *types.UnicityCertific
 	}, nil
 }
 
-func (c *BFTClientImpl) verifyLocalRootExtendsLatestUC(ctx context.Context, luc *types.UnicityCertificate) error {
+func (c *BFTClientImpl) verifyLocalRootExtendsLatestUC(ctx context.Context, luc *types.UnicityCertificate) ([]byte, error) {
 	if luc == nil || luc.InputRecord == nil {
-		return errors.New("latest UC input record is missing")
+		return nil, errors.New("latest UC input record is missing")
 	}
 	if c.roundManager == nil {
-		return errors.New("round manager is not initialized")
+		return nil, errors.New("round manager is not initialized")
 	}
 	localRoot, localBlockNumber, err := c.roundManager.CommittedRoot(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to read local committed SMT state: %w", err)
+		return nil, fmt.Errorf("failed to read local committed SMT state: %w", err)
 	}
-	// BFT represents the genesis/no-state root as empty bytes; the local SMT
-	// represents its empty tree as a real hash. After the first committed block,
-	// both sides use the aggregator-computed root and must match exactly.
-	if luc.GetRoundNumber() == 0 && len(luc.InputRecord.Hash) == 0 && localBlockNumber == nil {
-		return nil
+	if !matchesCertifiedState(luc, api.NewBigIntFromUint64(luc.GetRoundNumber()), localRoot, localBlockNumber) {
+		return nil, fmt.Errorf("%w: local block %v root %x, latest UC block %d root %x",
+			ErrCertifiedStateMismatch, localBlockNumber, localRoot, luc.GetRoundNumber(), luc.InputRecord.Hash)
 	}
-	if !bytes.Equal(localRoot, luc.InputRecord.Hash) {
-		return fmt.Errorf("%w: local root %s, latest UC root %s",
-			ErrCertifiedStateMismatch,
-			api.HexBytes(localRoot).String(),
-			api.HexBytes(luc.InputRecord.Hash).String())
-	}
-	return nil
+	return localRoot, nil
 }
 
 func (c *BFTClientImpl) CertificationRequest(ctx context.Context, block *models.Block) error {
@@ -1945,7 +1984,13 @@ func (c *BFTClientImpl) CertificationRequest(ctx context.Context, block *models.
 		"blockNumber", block.Index.String(),
 		"roundNumber", block.Index.Uint64())
 
-	if err := c.sendCertificationRequest(ctx, block.RootHash.String(), block.Index.Uint64(), block.ReferenceTime); err != nil {
+	if err := c.sendCertificationRequest(ctx, block); err != nil {
+		if errors.Is(err, ErrCertifiedStateMismatch) || errors.Is(err, ErrStaleCertificationRound) {
+			// A preflight refusal did not submit this proposal. Its storage
+			// owner will abandon it; do not retain it in the UC handler.
+			c.proposedBlock = nil
+			c.certRequestTime.Store(0)
+		}
 		c.logger.WithContext(ctx).Error("Failed to send certification request",
 			"blockNumber", block.Index.String(),
 			"error", err.Error())

@@ -66,7 +66,8 @@ func (c *recordingBFTClient) snapshot() []recordedBFTProposal {
 }
 
 type staleBFTClient struct {
-	called chan struct{}
+	called  chan struct{}
+	refusal error
 }
 
 func (c *staleBFTClient) Start(context.Context) error { return nil }
@@ -79,6 +80,9 @@ func (c *staleBFTClient) CertificationRequest(context.Context, *models.Block) er
 	select {
 	case c.called <- struct{}{}:
 	default:
+	}
+	if c.refusal != nil {
+		return c.refusal
 	}
 	return bft.ErrStaleCertificationRound
 }
@@ -486,6 +490,14 @@ func TestStartNewRoundWithSnapshotDoesNotReplayFinalizedRoundHistory(t *testing.
 }
 
 func TestStaleCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
+	testRefusedCertificationRequestAbandonsStoredDurableProposal(t, bft.ErrStaleCertificationRound)
+}
+
+func TestStateMismatchAbandonsStoredDurableProposal(t *testing.T) {
+	testRefusedCertificationRequestAbandonsStoredDurableProposal(t, bft.ErrCertifiedStateMismatch)
+}
+
+func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, refusal error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -517,12 +529,35 @@ func TestStaleCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	client := &staleBFTClient{called: make(chan struct{}, 1)}
+	client := &staleBFTClient{called: make(chan struct{}, 1), refusal: refusal}
 	rm.bftClient = client
 	defer func() {
 		cancel()
 		rm.roundWG.Wait()
 	}()
+
+	roundNumber := api.NewBigIntFromUint64(1)
+	var previousRoot api.HexBytes
+	var parentSnapshot smtbackend.Snapshot
+	if refusal == bft.ErrCertifiedStateMismatch {
+		// Shared storage has certified the predecessor but this manager is
+		// still on the empty tree. Its proposal's link will nevertheless be
+		// read from that newer stored row.
+		parentSnapshot, err = rm.smtBackend.CreateSnapshot(ctx)
+		require.NoError(t, err)
+		parentRequest := testutil.CreateTestCertificationRequest(t, "certified_parent")
+		parentLeaf, err := materializeCommitmentLeaf(parentRequest, 1755000000)
+		require.NoError(t, err)
+		parentResult, err := parentSnapshot.AddLeavesClassified(ctx, []smtbackend.LeafInput{parentLeaf})
+		require.NoError(t, err)
+		require.NoError(t, parentResult.ValidateAllAccepted(1))
+		previousRoot = parentResult.CandidateRoot
+		parent := models.NewBlock(roundNumber, "unicity", 0, "1.0", "test", previousRoot, nil, nil, 1755000000)
+		parent.Finalized = true
+		parent.Status = models.FinalityStatusFinalized
+		require.NoError(t, storage.BlockStorage().Store(ctx, parent))
+		roundNumber = api.NewBigIntFromUint64(2)
+	}
 
 	commitment := testutil.CreateTestCertificationRequest(t, "stale_durable_proposal")
 	leaf, err := materializeCommitmentLeaf(commitment, 1755000000)
@@ -532,10 +567,18 @@ func TestStaleCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
 	result, err := snapshot.AddLeavesClassified(ctx, []smtbackend.LeafInput{leaf})
 	require.NoError(t, err)
 	require.NoError(t, result.ValidateAllAccepted(1))
+	if parentSnapshot != nil {
+		// The old round snapshot was created before the local backend caught
+		// up. Reading the live tree during proposal construction would now
+		// give the certified parent instead of the real snapshot base.
+		require.NoError(t, parentSnapshot.Commit(ctx, smtbackend.CommitMetadata{
+			BlockNumber: api.NewBigIntFromUint64(1), RootHash: previousRoot,
+		}))
+	}
 
 	require.NoError(t, rm.StartNewRoundWithSnapshot(
 		ctx,
-		api.NewBigInt(big.NewInt(1)), 1755000000,
+		roundNumber, 1755000000,
 		snapshot,
 		[]*models.CertificationRequest{commitment},
 		[]smtbackend.LeafInput{leaf},
@@ -549,16 +592,24 @@ func TestStaleCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
 		t.Fatal("expected stale BFT client to be called")
 	}
 	require.Eventually(t, func() bool {
-		block, err := getBlockAnyFinalization(ctx, storage, api.NewBigInt(big.NewInt(1)))
+		block, err := getBlockAnyFinalization(ctx, storage, roundNumber)
 		require.NoError(t, err)
 		return block != nil && block.Status == models.FinalityStatusAbandoned
 	}, 2*time.Second, 10*time.Millisecond)
 
+	abandoned, err := getBlockAnyFinalization(ctx, storage, roundNumber)
+	require.NoError(t, err)
+	require.NotNil(t, abandoned)
+	require.Equal(t, snapshot.BaseRoot(), []byte(abandoned.ProposalBaseRoot))
+	if refusal == bft.ErrCertifiedStateMismatch {
+		require.Equal(t, previousRoot, abandoned.PreviousBlockHash)
+		require.False(t, bytes.Equal(abandoned.PreviousBlockHash, abandoned.ProposalBaseRoot))
+	}
 	visibleRecord, err := storage.AggregatorRecordStorage().GetByStateID(ctx, commitment.StateID)
 	require.NoError(t, err)
 	require.Nil(t, visibleRecord)
 
-	_, found, err := rm.LoadDurableProposal(ctx, api.NewBigInt(big.NewInt(1)))
+	_, found, err := rm.LoadDurableProposal(ctx, roundNumber)
 	require.NoError(t, err)
 	require.False(t, found)
 }
@@ -618,10 +669,12 @@ func TestStartNewRoundRetriesEqualFinalizingRoundProposal(t *testing.T) {
 		State:              RoundStateFinalizing,
 		Commitments:        []*models.CertificationRequest{commitment},
 		Snapshot:           snapshot,
+		proposalBaseRoot:   snapshot.BaseRoot(),
 		PendingRootHash:    append(api.HexBytes(nil), rootHash...),
 		PendingLeaves:      []smtbackend.LeafInput{leaf},
 		PendingCommitments: []*models.CertificationRequest{commitment},
 		ProposalTime:       time.Now(),
+		ProposalID:         "retry-proposal",
 	}
 
 	require.NoError(t, rm.StartNewRound(ctx, api.NewBigInt(big.NewInt(7)), 1755000000))
@@ -635,6 +688,22 @@ func TestStartNewRoundRetriesEqualFinalizingRoundProposal(t *testing.T) {
 	require.EqualValues(t, 7, proposals[0].blockNumber)
 	require.True(t, bytes.Equal(rootHash, proposals[0].rootHash))
 	require.Same(t, snapshot, rm.currentRound.Snapshot)
+
+	// A send failure can discard the snapshot while retaining the exact
+	// durable candidate. The same-round retry must still carry its base root.
+	rm.roundWG.Wait()
+	rm.roundMutex.Lock()
+	rm.currentRound.Snapshot = nil
+	rm.roundMutex.Unlock()
+	snapshot.Discard(ctx)
+	require.NoError(t, rm.StartNewRound(ctx, api.NewBigInt(big.NewInt(7)), 1755000000))
+	require.Eventually(t, func() bool {
+		return len(recorder.snapshot()) == 2
+	}, time.Second, 10*time.Millisecond)
+	loaded, found, err := rm.LoadDurableProposal(ctx, api.NewBigIntFromUint64(7))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, snapshot.BaseRoot(), []byte(loaded.ProposalBaseRoot))
 }
 
 func TestProposeBlockLinksToLatestFinalizedBlockAcrossRoundGap(t *testing.T) {
@@ -683,10 +752,11 @@ func TestProposeBlockLinksToLatestFinalizedBlockAcrossRoundGap(t *testing.T) {
 
 	rootHash := api.HexBytes(bytes.Repeat([]byte{0x33}, 32))
 	round := &Round{
-		Number:     api.NewBigInt(big.NewInt(3)),
-		StartTime:  time.Now(),
-		State:      RoundStateProcessing,
-		ProposalID: "gap-proposal-3",
+		Number:           api.NewBigInt(big.NewInt(3)),
+		StartTime:        time.Now(),
+		State:            RoundStateProcessing,
+		ProposalID:       "gap-proposal-3",
+		proposalBaseRoot: threadSafeSMT.GetRootHashRaw(),
 	}
 	rm.currentRound = round
 	require.NoError(t, rm.proposeBlock(ctx, round, api.NewBigInt(big.NewInt(3)), rootHash))
