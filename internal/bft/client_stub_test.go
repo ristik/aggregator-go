@@ -1495,3 +1495,29 @@ func TestBFTClientInitializationAfterEmptyRecoveryResumesStoredSuccessor(t *test
 		require.Equal(t, normal, client.status.Load().(status))
 	})
 }
+
+// The first stub round follows the committed height when that is past the number given at construction.
+func TestBFTClientStubStartsAfterTheCommittedHeight(t *testing.T) {
+	log, err := logger.New("warn", "text", "stdout", false)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		committed *api.BigInt
+		first     uint64
+		want      uint64
+	}{
+		{name: "nothing committed", first: 1, want: 1},
+		{name: "given number not yet committed", committed: api.NewBigIntFromUint64(3), first: 4, want: 4},
+		{name: "given number committed since construction", committed: api.NewBigIntFromUint64(4), first: 4, want: 5},
+		{name: "blocks committed since construction", committed: api.NewBigIntFromUint64(9), first: 1, want: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rm := &stubRoundManager{committedBlock: tc.committed}
+			stub := NewBFTClientStub(log, rm, api.NewBigIntFromUint64(tc.first), 0)
+			require.NoError(t, stub.Start(t.Context()))
+			defer stub.Stop()
+			require.Len(t, rm.startedRounds, 1)
+			require.Equal(t, tc.want, rm.startedRounds[0].Uint64())
+		})
+	}
+}
