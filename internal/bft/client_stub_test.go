@@ -19,6 +19,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial"
+	"github.com/unicitynetwork/aggregator-go/internal/utb/utbtest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -848,6 +849,37 @@ func TestBFTClientLocalStateBehindWithCertifiedRoot(t *testing.T) {
 			require.EqualValues(t, 11, rm.startedRounds[0].Uint64())
 		})
 	}
+}
+
+func TestBFTClientRepeatUCBehindWithSignedHistory(t *testing.T) {
+	ctx := t.Context()
+	client, history, _, committee, entry, _ := threeEpochs(t, utbtest.Partition)
+	added, gap, err := history.Ingest([][]byte{entry})
+	require.NoError(t, err)
+	require.False(t, gap)
+	require.Equal(t, 1, added)
+	client.noteAdmitted(ctx, history.Tip().Epoch)
+	tip := history.Tip()
+
+	held := signedResponse(t, 2, committee[:3])
+	client.authn.withShardConfHash(held.UC.ShardConfHash)
+	client.luc.Store(&held.UC)
+	client.lastRootRound.Store(held.UC.GetRootRoundNumber())
+	client.status.Store(initializing)
+	rm := &stubRoundManager{committedRoot: held.UC.InputRecord.Hash, committedBlock: api.NewBigIntFromUint64(2)}
+	client.roundManager = rm
+
+	repeat := *held
+	repeat.UC = *utbtest.CertificateWithTR(t, 5, 2, 151, committee[:3], held.UC.TRHash)
+	require.NoError(t, client.handleCombinedResponse(ctx, &repeat, nil))
+	require.Equal(t, []*api.BigInt{api.NewBigIntFromUint64(4)}, rm.startedRounds)
+	require.Equal(t, tip, history.Tip())
+	require.Equal(t, tip.Epoch, client.admittedHead.Load())
+	stored, err := history.Committee(2)
+	require.NoError(t, err)
+	raw, err := stored.MarshalCBOR()
+	require.NoError(t, err)
+	require.Equal(t, entry, raw)
 }
 
 func TestBFTClientRepeatUCRequiresExactStateAfterRecovery(t *testing.T) {
