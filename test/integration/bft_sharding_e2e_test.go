@@ -44,6 +44,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
 	"github.com/unicitynetwork/aggregator-go/internal/storage"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -169,7 +170,9 @@ func TestBFTShardingE2E(t *testing.T) {
 			ExpectedShardID: sid0,
 		})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "unicity certificate verification failed")
+		// The verifier refuses a context for any partition but the aggregation
+		// partition before it looks at the certificate.
+		require.Contains(t, err.Error(), "is not the aggregation partition")
 	})
 }
 
@@ -179,7 +182,7 @@ func TestBFTShardingE2E(t *testing.T) {
 
 func startMongo(ctx context.Context, t *testing.T) string {
 	t.Helper()
-	c, err := mongoContainer.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
+	c, err := mongotest.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Terminate(ctx) })
 	uri, err := c.ConnectionString(ctx)
@@ -538,7 +541,8 @@ func startBFTShardAggregator(ctx context.Context, t *testing.T, opts bftAggregat
 		},
 		Signing: config.SigningConfig{KeyConf: keyConf},
 		Processing: config.ProcessingConfig{
-			BatchLimit: 1000, MaxCommitmentsPerRound: 1000,
+			BatchLimit: 1000, MaxCommitmentsPerRound: 1000, CommitmentStreamBufferSize: 50000,
+			CollectPhaseDuration: 200 * time.Millisecond, CollectMiniBatchSize: 500,
 		},
 		Storage: config.StorageConfig{
 			UseRedisForCommitments: true,

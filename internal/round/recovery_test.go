@@ -24,6 +24,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/storage/mongodb"
 	redisStorage "github.com/unicitynetwork/aggregator-go/internal/storage/redis"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -56,7 +57,7 @@ func (s *RecoveryTestSuite) SetupSuite() {
 	s.Require().NoError(err)
 
 	// Start MongoDB container with replica set (required for transactions)
-	mongoC, err := mongoContainer.Run(s.ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
+	mongoC, err := mongotest.Run(s.ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
 	s.Require().NoError(err)
 	s.mongoCleanup = func() {
 		_ = mongoC.Terminate(s.ctx)
@@ -141,6 +142,53 @@ func TestStateIDsAndLeavesFromAggregatorRecordsBindsReferenceTime(t *testing.T) 
 	require.Equal(t, []api.StateID{stateID}, stateIDs)
 	require.Len(t, leaves, 1)
 	require.Equal(t, api.LeafValue(txHash.DataBytes(), referenceTime), leaves[0].Value)
+}
+
+func (s *RecoveryTestSuite) TestDuplicateRedisEntriesWaitForFinalization() {
+	t := s.T()
+	request := testutil.CreateTestCertificationRequest(t, "redis_duplicate_replay")
+	s.storeCommitmentsInRedis([]*models.CertificationRequest{request, request})
+	s.readPendingToMakeThemClaimed()
+	deliveries, err := s.commitmentQueue.GetAllPending(s.ctx)
+	require.NoError(t, err)
+	require.Len(t, deliveries, 2)
+	require.NotEqual(t, deliveries[0].StreamID, deliveries[1].StreamID)
+
+	rm := newStatusRM(t)
+	rm.storage = s.storage
+	rm.commitmentQueue = s.commitmentQueue
+	rm.config = &config.Config{}
+	rm.stateTracker = state.NewSyncStateTracker()
+	rm.startStatusRound(t, 1, 1000)
+	drops, err := rm.processMiniBatch(s.ctx, deliveries)
+	require.NoError(t, err)
+	require.Len(t, drops, 1)
+	rm.resolveDroppedCommitments(s.ctx, drops)
+
+	// A sweep can replay the very same stream ID during another minibatch.
+	drops, err = rm.processMiniBatch(s.ctx, deliveries[:1])
+	require.NoError(t, err)
+	require.Len(t, drops, 1)
+	rm.resolveDroppedCommitments(s.ctx, drops)
+	pending, err := s.commitmentQueue.CountUnprocessed(s.ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, pending)
+
+	root, err := rm.currentRound.Snapshot.RootHashRaw(s.ctx)
+	require.NoError(t, err)
+	block := models.NewBlock(rm.currentRound.Number, "unicity", 0, "1.0", "test", root, nil, nil, 1000)
+	storeDurableProposalForCurrentRound(t, s.ctx, rm, block)
+	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block))
+	rm.currentRound.Snapshot.Discard(s.ctx)
+	rm.clearProofPending()
+	deliveries, err = s.commitmentQueue.GetAllPending(s.ctx)
+	require.NoError(t, err)
+	require.Len(t, deliveries, 2)
+
+	finalizeReplay(t, rm, 2, 1001, deliveries)
+	pending, err = s.commitmentQueue.CountUnprocessed(s.ctx)
+	require.NoError(t, err)
+	require.Zero(t, pending, "both stream entries for the finalized state are acknowledged")
 }
 
 // Helper to create and store test data
@@ -933,6 +981,70 @@ func (s *RecoveryTestSuite) Test16_RecoveryCallsCleanup() {
 }
 
 // Helper to read pending commitments to make them "claimed" state
+// newMemoryRoundManager builds a round manager over the suite storage with an empty memory SMT.
+func (s *RecoveryTestSuite) newMemoryRoundManager(tracker *state.Tracker) *RoundManager {
+	cfg := config.Config{
+		Database: config.DatabaseConfig{Database: "test_recovery"},
+		Processing: config.ProcessingConfig{
+			CommitmentStreamBufferSize: 16,
+			MaxCommitmentsPerRound:     1000,
+		},
+		Sharding: config.ShardingConfig{Mode: config.ShardingModeStandalone},
+	}
+	rm, err := NewRoundManager(s.ctx, &cfg, s.testLogger, s.commitmentQueue, s.storage, nil, tracker, nil,
+		events.NewEventBus(s.testLogger), smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits)), nil)
+	s.Require().NoError(err)
+	return rm
+}
+
+func (s *RecoveryTestSuite) storeFinalizedBlocks(root []byte, numbers ...int64) {
+	for _, n := range numbers {
+		block := models.NewBlock(api.NewBigInt(big.NewInt(n)), "unicity", 0, "1.0", "mainnet", api.HexBytes(root), nil, nil, 1755000000)
+		block.Finalized = true
+		block.Status = models.FinalityStatusFinalized
+		s.Require().NoError(s.storage.BlockStorage().Store(s.ctx, block))
+	}
+}
+
+// Empty rounds store no SMT nodes. After a restart over a history of only empty rounds, the memory
+// SMT starts from the empty tree at the latest finalized block, not at no block at all: a repeat UC
+// for that block then finds the local state at its round instead of behind it.
+func (s *RecoveryTestSuite) Test17_RestoreEmptyHistoryRestoresCommittedBlockNumber() {
+	t := s.T()
+	emptyRoot := smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits).GetRootHashRaw()
+	s.storeFinalizedBlocks(emptyRoot, 1, 2, 3)
+
+	tracker := state.NewSyncStateTracker()
+	rm := s.newMemoryRoundManager(tracker)
+	restored, err := rm.restoreSmtFromStorage(s.ctx)
+	require.NoError(t, err)
+	require.NotNil(t, restored)
+	require.EqualValues(t, 3, restored.Int64())
+
+	root, blockNumber, err := rm.CommittedRoot(s.ctx)
+	require.NoError(t, err)
+	require.Equal(t, emptyRoot, root)
+	require.NotNil(t, blockNumber)
+	require.EqualValues(t, 3, blockNumber.Int64())
+	require.EqualValues(t, 3, tracker.GetLastSyncedBlock().Int64())
+}
+
+// Without SMT nodes and with a latest root that is not the empty root, startup keeps its earlier
+// behavior: the empty tree at no committed block.
+func (s *RecoveryTestSuite) Test17b_RestoreWithoutNodesKeepsNonEmptyHistoryUncommitted() {
+	t := s.T()
+	s.storeFinalizedBlocks(bytes.Repeat([]byte{0x17}, api.StateTreeKeyLengthBytes), 1)
+
+	rm := s.newMemoryRoundManager(state.NewSyncStateTracker())
+	restored, err := rm.restoreSmtFromStorage(s.ctx)
+	require.NoError(t, err)
+	require.Nil(t, restored)
+
+	_, blockNumber, err := rm.CommittedRoot(s.ctx)
+	require.NoError(t, err)
+	require.Nil(t, blockNumber)
+}
+
 func (s *RecoveryTestSuite) readPendingToMakeThemClaimed() {
 	// Reading from stream claims the messages (moves them to pending state)
 	commitmentChan := make(chan *models.CertificationRequest, 1000)

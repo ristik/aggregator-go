@@ -44,6 +44,15 @@ func NewBFTClientStub(logger *logger.Logger, roundManager RoundManager, nextRoun
 
 func (n *BFTClientStub) Start(ctx context.Context) error {
 	n.logger.Info("Starting BFT Client Stub")
+	// The number given at construction is read before startup recovery, which can
+	// finalize that very block, and a reactivated node holds later blocks.
+	_, height, err := n.roundManager.CommittedRoot(ctx)
+	if err != nil {
+		return fmt.Errorf("reading the committed height for the first stub round: %w", err)
+	}
+	if height != nil && height.Cmp(n.nextRoundNumber.Int) >= 0 {
+		n.nextRoundNumber = api.NewBigInt(new(big.Int).Add(height.Int, big.NewInt(1)))
+	}
 	// Fast rounds can put the stub clock ahead of wall time. Rebuilding
 	// an uncertified proposal requires a strictly later reference time.
 	var earliest uint64

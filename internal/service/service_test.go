@@ -42,6 +42,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/storage"
 	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 	"github.com/unicitynetwork/aggregator-go/pkg/jsonrpc"
 )
@@ -83,7 +84,7 @@ func setupMongoDBAndAggregator(t *testing.T, ctx context.Context) (string, func(
 	}()
 
 	// Start MongoDB container with replica set (required for transactions)
-	mongoContainer, err := mongodb.Run(ctx, "mongo:7.0", mongodb.WithReplicaSet("rs0"))
+	mongoContainer, err := mongotest.Run(ctx, "mongo:7.0", mongodb.WithReplicaSet("rs0"))
 	if err != nil {
 		t.Fatalf("Failed to start MongoDB container: %v", err)
 	}
@@ -114,6 +115,7 @@ func setupMongoDBAndAggregator(t *testing.T, ctx context.Context) (string, func(
 	os.Setenv("LOG_LEVEL", "warn")
 	os.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 	os.Setenv("BFT_ENABLED", "false")
+	os.Setenv("BFT_ALLOW_STUB", "true")
 
 	// Load configuration
 	cfg, err := config.Load()
@@ -1280,6 +1282,10 @@ func (q *recordingCommitmentQueue) MarkProcessed(context.Context, []interfaces.C
 	return nil
 }
 
+func (q *recordingCommitmentQueue) Discard(context.Context, []*models.CertificationRequest) ([]*models.CertificationRequest, error) {
+	return nil, nil
+}
+
 func (q *recordingCommitmentQueue) Delete(context.Context, []api.StateID) error {
 	return nil
 }
@@ -1513,8 +1519,8 @@ func TestMongoRetryUsesAdmittedDeadline(t *testing.T) {
 		certificationRequestValidator: signing.NewCertificationRequestValidator(shardingCfg, bfttypes.ShardID{}),
 	}
 
-	for _, replace := range []bool{false, true} {
-		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+	for _, reopen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reopen=%t", reopen), func(t *testing.T) {
 			req := createTestCertificationRequests(t, 1)[0]
 			req.CertificationData.ExpiresAt = nil
 			rm.referenceTime = 1000
@@ -1525,13 +1531,13 @@ func TestMongoRetryUsesAdmittedDeadline(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, original)
 			require.Equal(t, uint64(1100), original.EffectiveTimeout)
-			if replace {
-				require.NoError(t, queue.Delete(ctx, []api.StateID{req.StateID}))
+			if reopen {
+				require.NoError(t, queue.MarkProcessed(ctx, []interfaces.CertificationRequestAck{{StateID: req.StateID}}))
 			}
 
 			rm.referenceTime = 1050
 			resp, err = service.CertificationRequest(ctx, req)
-			if replace {
+			if reopen {
 				require.NoError(t, err)
 				require.Equal(t, "SUCCESS", resp.Status)
 			} else {
@@ -1539,16 +1545,22 @@ func TestMongoRetryUsesAdmittedDeadline(t *testing.T) {
 			}
 			require.Equal(t, api.ProofStatusPending, rm.ProofStatus(req.StateID))
 			rm.referenceTime = 1100
+			retired, err := queue.Discard(ctx, []*models.CertificationRequest{original})
+			require.NoError(t, err)
+			for _, row := range retired {
+				rm.tracker().ResolveDiscard(row.StateID, row.EffectiveTimeout, true)
+			}
 			row, err := queue.GetByStateID(ctx, req.StateID)
 			require.NoError(t, err)
-			if replace {
+			if reopen {
+				require.Empty(t, retired)
 				require.NotNil(t, row)
 				require.Equal(t, uint64(1150), row.EffectiveTimeout)
 				require.Equal(t, api.ProofStatusPending, rm.ProofStatus(req.StateID))
 				rm.referenceTime = 1150
 			} else {
-				require.NotNil(t, row)
-				require.Equal(t, uint64(1100), row.EffectiveTimeout)
+				require.Len(t, retired, 1)
+				require.Nil(t, row)
 			}
 			require.Equal(t, api.ProofStatusExpired, rm.ProofStatus(req.StateID))
 		})
@@ -1608,5 +1620,19 @@ func TestCertificationRequestClearsPendingMarkOverProcessedDuplicate(t *testing.
 			require.ErrorIs(t, err, interfaces.ErrDuplicateKey)
 			require.NotEqual(t, api.ProofStatusPending, rm.ProofStatus(req.StateID), "nothing is queued, the hint must not stay pending")
 		})
+	}
+}
+
+// The aggregator produces no no-deletion proof and says so, in both modes; there is no placeholder.
+func TestGetNoDeletionProofIsNotSupported(t *testing.T) {
+	for name, svc := range map[string]interface {
+		GetNoDeletionProof(context.Context) (*api.GetNoDeletionProofResponse, error)
+	}{
+		"aggregator": &AggregatorService{},
+		"parent":     &ParentAggregatorService{},
+	} {
+		resp, err := svc.GetNoDeletionProof(context.Background())
+		require.Nil(t, resp, name)
+		require.ErrorIs(t, err, api.ErrNotSupported, name)
 	}
 }
