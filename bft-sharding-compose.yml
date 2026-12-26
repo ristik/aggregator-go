@@ -38,11 +38,12 @@
 x-bft-base: &bft-base
   platform: linux/amd64
   user: "${USER_UID:-1001}:${USER_GID:-1001}"
-  image: "${BFT_CORE_IMAGE:-ghcr.io/unicitynetwork/bft-core:ceceacd11b7a735de74ce17884a3a45e0db1748d}"
-  pull_policy: missing
+  build:
+    context: .
+    dockerfile: Dockerfile.ubft
+  entrypoint: ["/bin/sh", "-c"]
 
 services:
-
   bft-root:
     <<: *bft-base
     container_name: aggregator-bft-root
@@ -56,7 +57,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
-    entrypoint: ["/busybox/sh", "-c"]
     command:
       - |
         if [ -f /genesis-root/node-info.json ] && [ -f /genesis/trust-base.json ] && [ -f /genesis-root/trust-base-signed.json ]; then
@@ -81,7 +81,6 @@ services:
     depends_on:
       bft-root:
         condition: service_healthy
-    entrypoint: ["/busybox/sh", "-c"]
     command:
       - |
         if [ -f /genesis/shard_0/node-info.json ] && [ -f /genesis/shard_0/shard-conf-7_0.json ] && [ -f /genesis/shard_1/node-info.json ] && [ -f /genesis/shard_1/shard-conf-7_0.json ]; then
