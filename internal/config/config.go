@@ -717,6 +717,21 @@ func (c *Config) Validate() error {
 	if c.Database.FinalizationInsertChunkSize > 0 && c.Database.FinalizationInsertChunkWorkers <= 0 {
 		return fmt.Errorf("MONGODB_FINALIZATION_INSERT_CHUNK_WORKERS must be positive when chunking is enabled")
 	}
+	// A certified leaf that MongoDB loses cannot be rebuilt: the shard stops, because its state no
+	// longer matches the certified one. With BFT on, a write must therefore be durable before its
+	// round is sent to the root. The stub certifies nothing that outlives it, so it stays free.
+	if c.BFT.Enabled {
+		switch wc := strings.TrimSpace(c.Database.WriteConcern); {
+		case wc == "1" || wc == "0":
+			return fmt.Errorf("MONGODB_WRITE_CONCERN=%s with BFT on can certify data that is lost if the primary fails; "+
+				"set MONGODB_WRITE_CONCERN=majority", wc)
+		case wc != "" && !c.Database.WriteJournal:
+			// an unset write concern is always journaled, see mongoWriteConcern
+			return errors.New("MONGODB_WRITE_JOURNAL=false with BFT on can certify data that is lost if MongoDB crashes; " +
+				"set MONGODB_WRITE_JOURNAL=true")
+		}
+	}
+
 	writeConcern := normalizeMongoWriteConcern(c.Database.WriteConcern)
 	switch writeConcern {
 	case "1", "majority":

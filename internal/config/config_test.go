@@ -136,6 +136,33 @@ func TestConfigValidateMongoWriteConcern(t *testing.T) {
 	})
 }
 
+func TestConfigValidateDurableWritesWithBFT(t *testing.T) {
+	for _, tc := range []struct {
+		concern string
+		journal bool
+		want    string // "" = accepted
+	}{
+		{"majority", true, ""},
+		{"", false, ""}, // unset is majority and journaled
+		{"1", true, "set MONGODB_WRITE_CONCERN=majority"},
+		{"0", true, "set MONGODB_WRITE_CONCERN=majority"},
+		{"majority", false, "set MONGODB_WRITE_JOURNAL=true"},
+	} {
+		cfg := validBFTShardTestConfig(t)
+		cfg.Database.WriteConcern, cfg.Database.WriteJournal = tc.concern, tc.journal
+		err := cfg.Validate()
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Fatalf("BFT on, concern %q journal %t: Validate() = %v, want %q", tc.concern, tc.journal, err, tc.want)
+		}
+	}
+
+	stub := validTestConfig()
+	stub.Database.WriteConcern, stub.Database.WriteJournal = "1", false
+	if err := stub.Validate(); err != nil {
+		t.Fatalf("the BFT stub must accept any write concern: %v", err)
+	}
+}
+
 func TestConfigValidate_CommitmentStreamBufferSize(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Processing.CommitmentStreamBufferSize = 0
