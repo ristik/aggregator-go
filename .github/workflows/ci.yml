@@ -33,6 +33,22 @@ jobs:
       - name: test
         run: make test
 
+  test-bft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Build the pinned root and run BFT end-to-end tests
+        run: |
+          export UBFT_BIN="$RUNNER_TEMP/ubft"
+          go build -mod=readonly -o "$UBFT_BIN" github.com/unicitynetwork/bft-core/cli/ubft
+          make test-bft
+
   # Builds and runs ONLY the RocksDB-backed disk-SMT tests, which are gated
   # behind the `rocksdb` build tag and therefore excluded from the default jobs
   # above. The `test` job already runs everything else without the tag, so this

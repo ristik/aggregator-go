@@ -1,4 +1,4 @@
-.PHONY: build test clean run lint fmt vet performance-test
+.PHONY: build test test-bft clean run lint fmt vet performance-test
 
 # Build variables
 BINARY_NAME=aggregator
@@ -30,6 +30,10 @@ test:
 test-race:
 	@echo "Running tests with race detection..."
 	@go test $(GO_BUILD_FLAGS) -race -v ./...
+
+# The long TestBFTIntegratedMeasurement stays opt-in.
+test-bft:
+	@go test -count=1 -tags=e2e_bft -timeout=15m -v -run '^TestBFT.*E2E$$' ./test/integration
 
 # Run benchmarks
 benchmark:

@@ -19,6 +19,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial"
+	"github.com/unicitynetwork/aggregator-go/internal/utb/utbtest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -409,7 +410,8 @@ func TestBFTClientInitializationPreservesProposalWhileLocalStateBehind(t *testin
 		bytes.Repeat([]byte{0x31}, api.SiblingSize), root, nil, testSealTimestamp)
 	proposal.ProposalBaseRoot = root
 	rm := &stubRoundManager{
-		committedRoot: root, committedBlock: api.NewBigIntFromUint64(5), // same root, earlier empty round
+		// behind by a block with leaves
+		committedRoot: bytes.Repeat([]byte{0x11}, api.SiblingSize), committedBlock: api.NewBigIntFromUint64(5),
 		durableLoadedBlock: proposal, durableLoadFound: true,
 	}
 	client := &BFTClientImpl{logger: log, roundManager: rm}
@@ -777,7 +779,7 @@ func TestBFTClientRepeatUCKeepsCollectionStoppedWhenRecoveryFails(t *testing.T) 
 	root := bytes.Repeat([]byte{0x32}, api.SiblingSize)
 	held := testUnicityCertificate(10, 20, root, nil)
 	repeated := testUnicityCertificate(10, 21, root, held.InputRecord.PreviousHash)
-	rm := &stubRoundManager{committedRoot: root, committedBlock: api.NewBigIntFromUint64(9)}
+	rm := &stubRoundManager{committedRoot: bytes.Repeat([]byte{0x31}, api.SiblingSize), committedBlock: api.NewBigIntFromUint64(9)}
 	client := &BFTClientImpl{logger: log, roundManager: rm}
 	client.status.Store(initializing)
 	client.luc.Store(held)
@@ -785,8 +787,8 @@ func TestBFTClientRepeatUCKeepsCollectionStoppedWhenRecoveryFails(t *testing.T) 
 	client.nextExpectedRound.Store(11)
 	tr := &certification.TechnicalRecord{Round: 12, Epoch: 1}
 
-	// The root alone also matches at some empty blocks. A missing durable
-	// proposal at the certified height must still stop collection.
+	// A missing durable proposal at a certified height whose root the local state
+	// does not have must stop collection.
 	require.ErrorIs(t, client.handleUnicityCertificate(t.Context(), repeated, tr), ErrCertifiedStateMismatch)
 	require.Len(t, rm.startedRounds, 0)
 	require.Equal(t, 1, rm.durableRecoveryCallCnt)
@@ -800,6 +802,103 @@ func TestBFTClientRepeatUCKeepsCollectionStoppedWhenRecoveryFails(t *testing.T) 
 	require.Same(t, held, client.luc.Load())
 	require.EqualValues(t, 11, client.nextExpectedRound.Load())
 	require.Equal(t, initializing, client.status.Load())
+}
+
+// The same root means the same leaves, so a node behind only by rounds that added none continues. A
+// different root, or a local state ahead of the certificate, still stops.
+func TestBFTClientLocalStateBehindWithCertifiedRoot(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	root := bytes.Repeat([]byte{0x32}, api.SiblingSize)
+	other := bytes.Repeat([]byte{0x31}, api.SiblingSize)
+	for _, tc := range []struct {
+		name      string
+		localRoot []byte
+		local     *api.BigInt
+		continues bool
+	}{
+		{"same root, earlier round", root, api.NewBigIntFromUint64(4), true},
+		{"other root, earlier round", other, api.NewBigIntFromUint64(4), false},
+		{"same root, later round", root, api.NewBigIntFromUint64(11), false},
+		{"same root, no committed block", root, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			held := testUnicityCertificate(10, 20, root, root)
+			rm := &stubRoundManager{committedRoot: tc.localRoot, committedBlock: tc.local}
+			client := &BFTClientImpl{logger: log, roundManager: rm}
+
+			_, preflightErr := client.verifyLocalRootExtendsLatestUC(t.Context(), held)
+
+			client.status.Store(initializing)
+			client.luc.Store(held)
+			client.lastRootRound.Store(held.GetRootRoundNumber())
+			repeatErr := client.handleUnicityCertificate(t.Context(), testUnicityCertificate(10, 21, root, root),
+				&certification.TechnicalRecord{Round: 11, Epoch: 1})
+
+			if !tc.continues {
+				require.ErrorIs(t, preflightErr, ErrCertifiedStateMismatch)
+				require.ErrorIs(t, repeatErr, ErrCertifiedStateMismatch)
+				require.Empty(t, rm.startedRounds)
+				return
+			}
+			require.NoError(t, preflightErr)
+			require.NoError(t, repeatErr)
+			require.Equal(t, 1, rm.durableRecoveryCallCnt)
+			require.Equal(t, tc.local, rm.committedBlock)
+			require.Len(t, rm.startedRounds, 1)
+			require.EqualValues(t, 11, rm.startedRounds[0].Uint64())
+		})
+	}
+}
+
+func TestBFTClientRepeatUCBehindWithSignedHistory(t *testing.T) {
+	ctx := t.Context()
+	client, history, _, committee, entry, _ := threeEpochs(t, utbtest.Partition)
+	added, gap, err := history.Ingest([][]byte{entry})
+	require.NoError(t, err)
+	require.False(t, gap)
+	require.Equal(t, 1, added)
+	client.noteAdmitted(ctx, history.Tip().Epoch)
+	tip := history.Tip()
+
+	held := signedResponse(t, 2, committee[:3])
+	client.authn.withShardConfHash(held.UC.ShardConfHash)
+	client.luc.Store(&held.UC)
+	client.lastRootRound.Store(held.UC.GetRootRoundNumber())
+	client.status.Store(initializing)
+	rm := &stubRoundManager{committedRoot: held.UC.InputRecord.Hash, committedBlock: api.NewBigIntFromUint64(2)}
+	client.roundManager = rm
+
+	repeat := *held
+	repeat.UC = *utbtest.CertificateWithTR(t, 5, 2, 151, committee[:3], held.UC.TRHash)
+	require.NoError(t, client.handleCombinedResponse(ctx, &repeat, nil))
+	require.Equal(t, []*api.BigInt{api.NewBigIntFromUint64(4)}, rm.startedRounds)
+	require.Equal(t, tip, history.Tip())
+	require.Equal(t, tip.Epoch, client.admittedHead.Load())
+	stored, err := history.Committee(2)
+	require.NoError(t, err)
+	raw, err := stored.MarshalCBOR()
+	require.NoError(t, err)
+	require.Equal(t, entry, raw)
+}
+
+func TestBFTClientRepeatUCRequiresExactStateAfterRecovery(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	root := bytes.Repeat([]byte{0x32}, api.SiblingSize)
+	// Storage reported a recovered block, but the committed state did not advance.
+	rm := &stubRoundManager{committedRoot: root, committedBlock: api.NewBigIntFromUint64(4), durableRecovered: true}
+	client := &BFTClientImpl{logger: log, roundManager: rm}
+	held := testUnicityCertificate(10, 20, root, root)
+	client.status.Store(initializing)
+	client.luc.Store(held)
+	client.lastRootRound.Store(held.GetRootRoundNumber())
+	err = client.handleUnicityCertificate(t.Context(), testUnicityCertificate(10, 21, root, root),
+		&certification.TechnicalRecord{Round: 11, Epoch: 1})
+	require.ErrorIs(t, err, ErrCertifiedStateMismatch)
+	require.Equal(t, 1, rm.durableRecoveryCallCnt)
+	require.Empty(t, rm.startedRounds)
+	require.Same(t, held, client.luc.Load())
 }
 
 func TestBFTClientCanceledFinalizationDoesNotPublishFatal(t *testing.T) {
