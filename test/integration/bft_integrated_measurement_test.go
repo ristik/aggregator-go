@@ -256,6 +256,7 @@ func newCluster(t *testing.T, ubft, mongoURI, redisHost string, redisPort, n, po
 			name: fmt.Sprintf("m%s-%d", tag, i), port: strconv.Itoa(portBase + 10 + i), bftListen: fmt.Sprintf("/ip4/127.0.0.1/tcp/%d", portBase+40+i),
 			mongoURI: mongoURI, redisHost: redisHost, redisPort: redisPort, stream: fmt.Sprintf("commitments:meas:%s:%d", tag, i),
 			conf: sh.conf, keys: keys, root: root, shardIDLength: bits, smt: shardSMT, out: &sh.agg,
+			standalone: n == 1, // bft-shard mode refuses the empty shard ID
 		}
 		c.shards = append(c.shards, sh)
 	}
