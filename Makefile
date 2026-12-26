@@ -1,4 +1,4 @@
-.PHONY: run-stub build test test-race test-docker test-docker-race test-docker-rocksdb test-docker-e2e test-docker-all clean run lint fmt vet performance-test
+.PHONY: run-stub build test test-race test-bft test-docker test-docker-race test-docker-rocksdb test-docker-e2e test-docker-all clean run lint fmt vet performance-test
 
 # Build variables
 BINARY_NAME=aggregator
@@ -53,8 +53,13 @@ test-docker-rocksdb:
 # The e2e_bft end-to-end tests. TestBFTIntegratedMeasurement, also behind
 # e2e_bft, is a long measurement and runs only when asked for:
 #   scripts/test-in-docker.sh go test -tags e2e_bft -run TestBFTIntegratedMeasurement -timeout 70m ./test/integration/
+BFT_TEST_ARGS := -count=1 -tags=e2e_bft -timeout=15m -v -run '^TestBFT.*E2E$$' ./test/integration
+
+test-bft:
+	@go test $(BFT_TEST_ARGS)
+
 test-docker-e2e:
-	@scripts/test-in-docker.sh go test -tags e2e_bft -run '^(TestBFTShardingE2E|TestBFTConsolidationE2E|TestBFTRestoreBehindByEmptyRoundsE2E|TestBFTRestoreResubmitsSkippedProposalOnceE2E)$$' -timeout 30m ./test/integration/
+	@scripts/test-in-docker.sh go test $(BFT_TEST_ARGS)
 
 # The default suite, the rocksdb-gated tests and the e2e_bft tests
 test-docker-all: test-docker test-docker-rocksdb test-docker-e2e
