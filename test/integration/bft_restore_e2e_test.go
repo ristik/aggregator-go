@@ -32,7 +32,8 @@ func TestBFTRestoreBehindByEmptyRoundsE2E(t *testing.T) {
 	ubft := buildBinary(t, os.Getenv("UBFT_BIN"), "github.com/unicitynetwork/bft-core/cli/ubft", "ubft")
 	mongoURI := startMongoCleanly(t)
 	redisHost, redisPort := startRedisCleanly(t)
-	c := newCluster(t, ubft, mongoURI, redisHost, redisPort, 1, 39600, nil, "restore")
+	// Keep the fixed listeners out of the ephemeral range used by earlier tests.
+	c := newCluster(t, ubft, mongoURI, redisHost, redisPort, 1, 9550, nil, "restore")
 	sh := c.shards[0]
 	stop := func() { sh.stopFn(); sh.stopFn = nil }
 	start := func() { sh.stopFn = startConsolidationAggregator(ctx, t, sh.opts) }
@@ -75,7 +76,7 @@ func TestBFTRestoreResubmitsSkippedProposalOnceE2E(t *testing.T) {
 	ubft := buildBinary(t, os.Getenv("UBFT_BIN"), "github.com/unicitynetwork/bft-core/cli/ubft", "ubft")
 	mongoURI := startMongoCleanly(t)
 	redisHost, redisPort := startRedisCleanly(t)
-	c := newCluster(t, ubft, mongoURI, redisHost, redisPort, 1, 39720, nil, "skipped")
+	c := newCluster(t, ubft, mongoURI, redisHost, redisPort, 1, 9610, nil, "skipped")
 	sh := c.shards[0]
 	stop := func() { sh.stopFn(); sh.stopFn = nil }
 	start := func() { sh.stopFn = startConsolidationAggregator(ctx, t, sh.opts) }
