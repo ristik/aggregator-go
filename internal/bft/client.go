@@ -1599,6 +1599,9 @@ func (c *BFTClientImpl) reconcileRepeatedUC(ctx context.Context, uc *types.Unici
 			if matchesCertifiedState(uc, certifiedRound, localRoot, localRound) {
 				return true, nil
 			}
+		} else if behindWithCertifiedRoot(uc, localRoot, localRound) {
+			c.logBehindWithCertifiedRoot(ctx, uc, localRound)
+			return false, nil
 		}
 	}
 
@@ -1611,6 +1614,23 @@ func matchesCertifiedState(uc *types.UnicityCertificate, certifiedRound *api.Big
 		return true // BFT uses empty bytes for the genesis/no-state root
 	}
 	return localRound != nil && localRound.Cmp(certifiedRound.Int) == 0 && bytes.Equal(localRoot, uc.InputRecord.Hash)
+}
+
+// behindWithCertifiedRoot reports that the local tree is the certified one while the local height is
+// below the certified round. The tree only grows, so the same root means the same leaves: the rounds
+// in between added none, and this node can build on its state. This happens after a database is
+// restored from a copy that is older only by empty rounds.
+//
+// The local height is not written here. The next certified block records it, and until then the
+// committed height stays equal to a stored block, which disk startup and followers require.
+func behindWithCertifiedRoot(uc *types.UnicityCertificate, localRoot []byte, localRound *api.BigInt) bool {
+	return localRound != nil && localRound.Cmp(api.NewBigIntFromUint64(uc.GetRoundNumber()).Int) < 0 &&
+		bytes.Equal(localRoot, uc.InputRecord.Hash)
+}
+
+func (c *BFTClientImpl) logBehindWithCertifiedRoot(ctx context.Context, uc *types.UnicityCertificate, localRound *api.BigInt) {
+	c.logger.WithContext(ctx).Warn("Local state has the certified root at an earlier round; the rounds in between added no leaves, continuing",
+		"localRound", localRound.String(), "certifiedRound", uc.GetRoundNumber(), "root", api.HexBytes(uc.InputRecord.Hash).String())
 }
 
 func (c *BFTClientImpl) finalizeDurableProposalFromUC(ctx context.Context, uc *types.UnicityCertificate) (bool, error) {
@@ -1918,6 +1938,10 @@ func (c *BFTClientImpl) verifyLocalRootExtendsLatestUC(ctx context.Context, luc 
 	localRoot, localBlockNumber, err := c.roundManager.CommittedRoot(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read local committed SMT state: %w", err)
+	}
+	if behindWithCertifiedRoot(luc, localRoot, localBlockNumber) {
+		c.logBehindWithCertifiedRoot(ctx, luc, localBlockNumber)
+		return localRoot, nil
 	}
 	if !matchesCertifiedState(luc, api.NewBigIntFromUint64(luc.GetRoundNumber()), localRoot, localBlockNumber) {
 		return nil, fmt.Errorf("%w: local block %v root %x, latest UC block %d root %x",
