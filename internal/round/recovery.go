@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/unicitynetwork/aggregator-go/internal/bft"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	smtbackend "github.com/unicitynetwork/aggregator-go/internal/smt/backend"
@@ -197,6 +198,8 @@ func (rm *RoundManager) advanceMatchingFinalizedHeight(ctx context.Context, bloc
 	}
 	return true, nil
 }
+
+var _ bft.DurableProposalLoader = (*RoundManager)(nil)
 
 // LoadDurableProposal returns a proposed row for the requested round. During
 // certificate recovery, includeFinalized also allows an already finalized row
@@ -538,29 +541,20 @@ func (rm *RoundManager) ackRecoveredProposalCommitments(ctx context.Context, blo
 	if rm.commitmentQueue == nil || len(stateIDs) == 0 {
 		return
 	}
+	ackEntries := rm.takeFinalizedStreamAcks(stateIDs, nil)
 	commitmentMap, err := rm.commitmentQueue.GetByStateIDs(ctx, stateIDs)
 	if err != nil {
-		rm.logger.WithContext(ctx).Warn("Failed to load durable proposal commitments for ack",
-			"blockNumber", blockNumber.String(),
-			"error", err.Error())
-		return
+		rm.logger.WithContext(ctx).Warn("Failed to load finalized commitments for ack",
+			"blockNumber", blockNumber.String(), "error", err.Error())
+		rm.signalRedisPendingSweepReset()
 	}
-	if len(commitmentMap) == 0 {
-		return
-	}
-	ackEntries := make([]interfaces.CertificationRequestAck, 0, len(commitmentMap))
 	for _, commitment := range commitmentMap {
 		ackEntries = append(ackEntries, interfaces.CertificationRequestAck{
 			StateID:  commitment.StateID,
 			StreamID: commitment.StreamID,
 		})
 	}
-	if err := rm.commitmentQueue.MarkProcessed(ctx, ackEntries); err != nil {
-		rm.logger.WithContext(ctx).Warn("Failed to ack durable proposal commitments",
-			"blockNumber", blockNumber.String(),
-			"commitments", len(ackEntries),
-			"error", err.Error())
-	}
+	rm.ackFinalizedCommitments(ctx, ackEntries)
 }
 
 func recoverMissingSMTNodes(

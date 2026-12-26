@@ -343,3 +343,36 @@ func TestAdmissionCompletionIsBoundToPendingEntry(t *testing.T) {
 	c.advance(time.Second, 300)
 	require.Equal(t, api.ProofStatusExpired, tr.Status(id), "the previous admission cannot renew a new entry")
 }
+
+func TestDiscardDuringRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		deadline, queued uint64
+		want             api.ProofStatus
+	}{
+		{"failed replacement", 300, 0, api.ProofStatusExpired},
+		{"discarded deadline", 200, 200, api.ProofStatusExpired},
+		{"successful replacement", 300, 300, api.ProofStatusPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := New(Config{})
+			id := sid(1)
+			tr.MarkPending(id, 200)
+			_, finish := tr.BeginAdmission(id, tc.deadline)
+			tr.ResolveDiscard(id, 200, true)
+			tr.ResolveDiscard(id, 200, true)
+			require.Equal(t, api.ProofStatusPending, tr.Status(id), "Store is still outstanding")
+			finish(tc.queued)
+			require.Equal(t, tc.want, tr.Status(id))
+		})
+	}
+}
+
+func TestDiscardOfOutstandingDeliveryWinsOverStoreCompletion(t *testing.T) {
+	tr := New(Config{})
+	id := sid(1)
+	_, finish := tr.BeginAdmission(id, 200)
+	tr.ResolveDiscard(id, 200, true)
+	finish(200)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id))
+}

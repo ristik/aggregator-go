@@ -56,6 +56,7 @@ type pendEntry struct {
 	// A provisional mark belongs only to outstanding Store calls. Once any
 	// succeeds, a losing caller can no longer withdraw it.
 	provisional bool
+	retired     bool // the previous deadline was discarded while a replacement Store was outstanding
 	stores      int
 	heapIdx     int // position in the deadline heap, -1 when not a member
 }
@@ -244,7 +245,7 @@ func (t *Tracker) BeginAdmission(id api.StateID, deadline uint64) (bool, func(ui
 			return
 		}
 		e.stores--
-		if queuedDeadline != 0 {
+		if queuedDeadline != 0 && !(e.retired && queuedDeadline == e.deadline) {
 			t.confirmLocked(e, queuedDeadline)
 		}
 		removed := e.stores == 0 && e.provisional
@@ -278,6 +279,7 @@ func (t *Tracker) pendingLocked(key string, deadline uint64) (*pendEntry, bool) 
 func (t *Tracker) confirmLocked(e *pendEntry, deadline uint64) {
 	if e.provisional || deadline > e.deadline {
 		e.provisional = false
+		e.retired = false
 		e.deadline = deadline
 		if e.heapIdx >= 0 {
 			heap.Fix(&t.deadline, e.heapIdx)
@@ -416,6 +418,33 @@ func (t *Tracker) HeapLen() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return len(t.deadline)
+}
+
+// ResolveDiscard updates the hint for a retired delivery only if the tracker
+// still refers to its deadline. A newer admission may race the queue operation.
+func (t *Tracker) ResolveDiscard(id api.StateID, deadline uint64, expired bool) {
+	key := id.String()
+	t.mu.Lock()
+	entry := t.pending[key]
+	if entry != nil && (entry.deadline != deadline || entry.inRound || entry.retired) {
+		t.mu.Unlock()
+		return
+	}
+	// A replacement Store may already have succeeded but not yet returned.
+	// Retire the old deadline while keeping the outstanding admission visible.
+	if entry != nil && entry.stores > 0 && !entry.provisional {
+		entry.provisional = true
+		entry.retired = true
+	} else {
+		t.deleteLocked(key)
+	}
+	if expired {
+		t.addExpiredLocked(key, t.cfg.Now())
+	}
+	t.gaugesLocked()
+	cb := t.notify
+	t.mu.Unlock()
+	fire(cb, expired || entry != nil)
 }
 
 // MarkExpired records state IDs dropped because their effective timeout passed.

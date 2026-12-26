@@ -103,9 +103,9 @@ func fixtureCertificateWithTR(t *testing.T, network types.NetworkID, epoch, root
 	t.Helper()
 	ir := &types.InputRecord{Version: 1, RoundNumber: 3, Epoch: 0, PreviousHash: []byte{1}, Hash: []byte{2}, SummaryValue: []byte{3}, Timestamp: 1,
 		BlockHash: []byte{4}, SumOfEarnedFees: 0, ETHash: []byte{5}}
-	confHash := sha256.Sum256([]byte("shard conf"))
+	confHash := confHash(t, &types.PartitionDescriptionRecord{NetworkID: network, PartitionID: fixturePartition})
 	sTree, err := types.CreateShardTree(types.ShardingScheme{}, []types.ShardTreeInput{{Shard: types.ShardID{}, IR: ir, TRHash: trHash,
-		ShardConfHash: confHash[:]}}, gocrypto.SHA256)
+		ShardConfHash: confHash}}, gocrypto.SHA256)
 	require.NoError(t, err)
 	stCert, err := sTree.Certificate(types.ShardID{})
 	require.NoError(t, err)
@@ -118,6 +118,6 @@ func fixtureCertificateWithTR(t *testing.T, network types.NetworkID, epoch, root
 	}
 	utCert, err := ut.Certificate(fixturePartition)
 	require.NoError(t, err)
-	return &types.UnicityCertificate{Version: 1, InputRecord: ir, TRHash: trHash, ShardConfHash: confHash[:], ShardTreeCertificate: stCert,
+	return &types.UnicityCertificate{Version: 1, InputRecord: ir, TRHash: trHash, ShardConfHash: confHash, ShardTreeCertificate: stCert,
 		UnicityTreeCertificate: utCert, UnicitySeal: seal}
 }

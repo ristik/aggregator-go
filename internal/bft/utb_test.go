@@ -175,6 +175,9 @@ func TestUnknownEpochIsDroppedThenCaughtUpByTheWorker(t *testing.T) {
 	require.Equal(t, uint64(3), tipOf(h), "the worker admits what the root holds, one authenticated entry at a time")
 	require.Equal(t, uint64(3), c.admittedHead.Load())
 	require.NoError(t, c.authn.beginIntake(context.Background()).verifyUC(uc, partition, types.ShardID{}))
+
+	uc.ShardConfHash = confHash(t, &types.PartitionDescriptionRecord{NetworkID: 5, PartitionID: partition, Epoch: 1})
+	require.ErrorContains(t, c.authn.beginIntake(context.Background()).verifyUC(uc, partition, types.ShardID{}), "invalid shard configuration hash")
 }
 
 // A response for another shard is refused before its certificate is looked at, so it never wakes the worker.
