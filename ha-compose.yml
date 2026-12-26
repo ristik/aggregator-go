@@ -1,9 +1,12 @@
+x-bft-base: &bft-base
+  platform: linux/amd64
+  user: "${USER_UID:-1001}:${USER_GID:-1001}"
+  build:
+    context: .
+    dockerfile: Dockerfile.ubft
+  entrypoint: ["/bin/sh", "-c"]
+
 services:
-  x-bft: &bft-base
-    platform: linux/amd64
-    user: "${USER_UID:-1001}:${USER_GID:-1001}"
-    # https://github.com/unicitynetwork/bft-core/pkgs/container/bft-core
-    image: ghcr.io/unicitynetwork/bft-core:ceceacd11b7a735de74ce17884a3a45e0db1748d
   bft-root:
     ports:
       - "8002:8002" # expose rpc server
@@ -16,7 +19,6 @@ services:
       interval: 5s
     networks:
       - default
-    entrypoint: ["/busybox/sh", "-c"]
     command:
       - |
         if [ -f /genesis/root/node-info.json ] && [ -f /genesis/trust-base.json ] && [ -f /genesis/root/trust-base-signed.json ]; then
@@ -46,7 +48,6 @@ services:
       - "11003:11003"
     networks:
       - default
-    entrypoint: ["/busybox/sh", "-c"]
     command:
       - |
         if [ -f /genesis/aggregator/node-info.json ] && [ -f /genesis/shard-conf-7_0.json ]; then
@@ -272,7 +273,7 @@ services:
       BFT_ENABLED: "true"
       BFT_SHARD_CONF_FILE: "/app/bft-config/shard-conf-7_0.json"
       BFT_TRUST_BASE_FILES: "/app/bft-config/trust-base.json"
-      BFT_RPC_ADDRESS: "http://127.0.0.1:8002"
+      BFT_RPC_ADDRESS: "http://bft-root:8002"
       # BFT_BOOTSTRAP_ADDRESSES will be set dynamically by the entrypoint script
     entrypoint: ["/bin/sh", "-c"]
     command:

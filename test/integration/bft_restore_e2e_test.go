@@ -10,11 +10,15 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/unicitynetwork/bft-go-base/types"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
+	"github.com/unicitynetwork/aggregator-go/internal/models"
+	smtbackend "github.com/unicitynetwork/aggregator-go/internal/smt/backend"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -28,7 +32,8 @@ func TestBFTRestoreBehindByEmptyRoundsE2E(t *testing.T) {
 	ubft := buildBinary(t, os.Getenv("UBFT_BIN"), "github.com/unicitynetwork/bft-core/cli/ubft", "ubft")
 	mongoURI := startMongoCleanly(t)
 	redisHost, redisPort := startRedisCleanly(t)
-	c := newCluster(t, ubft, mongoURI, redisHost, redisPort, 1, 39600, nil, "restore")
+	// Keep the fixed listeners out of the ephemeral range used by earlier tests.
+	c := newCluster(t, ubft, mongoURI, redisHost, redisPort, 1, 9550, nil, "restore")
 	sh := c.shards[0]
 	stop := func() { sh.stopFn(); sh.stopFn = nil }
 	start := func() { sh.stopFn = startConsolidationAggregator(ctx, t, sh.opts) }
@@ -62,6 +67,110 @@ func TestBFTRestoreBehindByEmptyRoundsE2E(t *testing.T) {
 	verifyAll(t, c, sh, sent)
 	certify("after-restore")
 
+}
+
+// A backup can contain a proposal from a round the root certified as empty.
+// Its leaf must still be eligible for submission after the restore.
+func TestBFTRestoreResubmitsSkippedProposalOnceE2E(t *testing.T) {
+	ctx := t.Context()
+	ubft := buildBinary(t, os.Getenv("UBFT_BIN"), "github.com/unicitynetwork/bft-core/cli/ubft", "ubft")
+	mongoURI := startMongoCleanly(t)
+	redisHost, redisPort := startRedisCleanly(t)
+	c := newCluster(t, ubft, mongoURI, redisHost, redisPort, 1, 9610, nil, "skipped")
+	sh := c.shards[0]
+	stop := func() { sh.stopFn(); sh.stopFn = nil }
+	start := func() { sh.stopFn = startConsolidationAggregator(ctx, t, sh.opts) }
+
+	client, err := mongo.Connect(ctx, options.Client().ApplyURI(mongoURI))
+	require.NoError(t, err)
+	defer func() { _ = client.Disconnect(context.Background()) }()
+	db := client.Database(dbNameFor(sh.opts))
+
+	checkProof := func(req *api.CertificationRequest) *models.AggregatorRecord {
+		proof := fetchInclusionProofV2(t, sh.serving(), req.StateID, 35*time.Second)
+		require.NoError(t, c.verifyProof(sh, req, proof))
+		var uc types.UnicityCertificate
+		require.NoError(t, types.Cbor.Unmarshal(proof.InclusionProof.UnicityCertificate, &uc))
+		require.Equal(t, uc.GetRoundNumber(), proof.BlockNumber)
+		record, err := sh.agg.stor.AggregatorRecordStorage().GetByStateID(ctx, req.StateID)
+		require.NoError(t, err)
+		require.NotNil(t, record)
+		require.LessOrEqual(t, record.BlockNumber.Uint64(), proof.BlockNumber)
+		require.NotNil(t, proof.InclusionProof.ReferenceTime)
+		require.Equal(t, record.ReferenceTime, *proof.InclusionProof.ReferenceTime)
+		block, err := sh.agg.stor.BlockStorage().GetByNumber(ctx, record.BlockNumber)
+		require.NoError(t, err)
+		require.NotNil(t, block)
+		require.Equal(t, block.ReferenceTime, record.ReferenceTime)
+		return record
+	}
+
+	first := c.newState(sh, "original")
+	require.Eventually(t, func() bool { return c.submit(sh, first) }, 30*time.Second, 200*time.Millisecond)
+	original := checkProof(first)
+	pending := testutil.CreateTestCertificationRequest(t, "skipped")
+	snapshot, err := sh.agg.mgr.GetSMTBackend().CreateSnapshot(ctx)
+	require.NoError(t, err)
+	baseRoot := snapshot.BaseRoot()
+	key, err := pending.StateID.GetTreeKey()
+	require.NoError(t, err)
+	pending.ReferenceTime = sh.agg.mgr.CurrentReferenceTime()
+	value, err := pending.LeafValue(pending.ReferenceTime)
+	require.NoError(t, err)
+	applied, err := snapshot.AddLeavesClassified(ctx, []smtbackend.LeafInput{{Key: key, Value: value}})
+	snapshot.Discard(ctx)
+	require.NoError(t, err)
+	require.NoError(t, applied.ValidateAllAccepted(1))
+
+	stop()
+	backup := dumpDatabase(t, db)
+	copiedAt := latestBlockNumber(t, db)
+	start()
+	waitForBlock(t, sh.serving(), copiedAt+5, 60*time.Second)
+	head, err := sh.agg.stor.BlockStorage().GetLatest(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, head)
+	require.Equal(t, baseRoot, []byte(head.RootHash))
+	stop()
+
+	restoreDatabase(t, db, backup)
+	// Replace any in-flight empty proposal at this index with the pending leaf.
+	index := api.NewBigIntFromUint64(uint64(copiedAt + 1))
+	block := models.NewBlock(index, "unicity", 0, "1.0", "testnet", applied.CandidateRoot, head.RootHash, nil, pending.ReferenceTime)
+	block.ProposalBaseRoot = head.RootHash
+	block.Status = models.FinalityStatusProposed
+	block.ProposalID = "skipped"
+	record := models.NewAggregatorRecord(pending, index, api.NewBigIntFromUint64(0))
+	record.ProposalID = block.ProposalID
+	rawBlock, err := block.ToBSON()
+	require.NoError(t, err)
+	rawRecord, err := record.ToBSON()
+	require.NoError(t, err)
+	_, err = db.Collection("blocks").ReplaceOne(ctx, bson.M{"index": rawBlock.Index, "finalized": false}, rawBlock, options.Replace().SetUpsert(true))
+	require.NoError(t, err)
+	_, err = db.Collection("aggregator_records").InsertOne(ctx, rawRecord)
+	require.NoError(t, err)
+
+	start()
+	waitForBlock(t, sh.serving(), head.Index.Int64()+1, 60*time.Second)
+	require.Equal(t, original.ReferenceTime, checkProof(first).ReferenceTime)
+	req := pending.ToAPI()
+	require.Eventually(t, func() bool { return c.submit(sh, req) }, 30*time.Second, 200*time.Millisecond)
+	finalized := checkProof(req)
+	require.Greater(t, finalized.BlockNumber.Uint64(), head.Index.Uint64())
+	require.Equal(t, original.ReferenceTime, checkProof(first).ReferenceTime)
+
+	stop()
+	start()
+	waitForBlock(t, sh.serving(), finalized.BlockNumber.Int64()+1, 60*time.Second)
+	require.Equal(t, original.ReferenceTime, checkProof(first).ReferenceTime)
+	require.Equal(t, finalized.ReferenceTime, checkProof(req).ReferenceTime)
+	skipped, err := sh.agg.stor.BlockStorage().GetByNumber(ctx, index)
+	require.NoError(t, err)
+	require.Nil(t, skipped)
+	count, err := db.Collection("aggregator_records").CountDocuments(ctx, bson.M{"stateId": req.StateID.String()})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count, "one pending record and one finalized record")
 }
 
 func verifyAll(t *testing.T, c *cluster, sh *clusterShard, sent []*api.CertificationRequest) {

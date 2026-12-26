@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -25,10 +26,8 @@ import (
 	p2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go"
 	mongoContainer "github.com/testcontainers/testcontainers-go/modules/mongodb"
 	redisContainer "github.com/testcontainers/testcontainers-go/modules/redis"
-	"github.com/testcontainers/testcontainers-go/wait"
 	cmdbft "github.com/unicitynetwork/bft-core/cli/ubft/cmd"
 	abcrypto "github.com/unicitynetwork/bft-go-base/crypto"
 	bfttypes "github.com/unicitynetwork/bft-go-base/types"
@@ -48,8 +47,6 @@ import (
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
-const bftCoreImage = "ghcr.io/unicitynetwork/bft-core:ceceacd11b7a735de74ce17884a3a45e0db1748d"
-
 const (
 	bftNetworkID       bfttypes.NetworkID       = 3
 	bftPartitionID     bfttypes.PartitionID     = 7
@@ -68,10 +65,11 @@ const (
 func TestBFTShardingE2E(t *testing.T) {
 	ctx := t.Context()
 
+	ubft := buildBinary(t, os.Getenv("UBFT_BIN"), "github.com/unicitynetwork/bft-core/cli/ubft", "ubft")
 	mongoURI := startMongo(ctx, t)
 	redisHost, redisPort := startRedis(ctx, t)
 
-	root := startBFTRoot(ctx, t)
+	root := startHostRoot(t, ubft, 9120, 9121)
 	t.Logf("BFT root: rest=%s p2p=%s bootstrap=%s", root.restURL, root.p2pAddr, root.bootstrapAddr)
 
 	sid0, sid1 := bfttypes.ShardID{}.Split()
@@ -210,122 +208,6 @@ type bftRootInfo struct {
 	p2pAddr       string // host:port for P2P
 	bootstrapAddr string // multiaddr the aggregators dial
 	trustBase     bfttypes.RootTrustBase
-}
-
-// startBFTRoot starts a bft-core root node container, waits for RPC
-// readiness, and returns the dial info plus the generated trust base.
-func startBFTRoot(ctx context.Context, t *testing.T) *bftRootInfo {
-	t.Helper()
-
-	// Keep genesis under /tmp because the image runs as nonroot in this
-	// testcontainers setup.
-	cmdScript := `
-        mkdir -p /tmp/genesis/root
-        if [ -f /tmp/genesis/root/node-info.json ] && [ -f /tmp/genesis/trust-base.json ] && [ -f /tmp/genesis/root/trust-base-signed.json ]; then
-          echo "Genesis files already exist, skipping initialization."
-        else
-          echo "Creating root genesis..." &&
-          ubft root-node init --home /tmp/genesis/root -g &&
-          echo "Creating root trust base..." &&
-          ubft trust-base generate --home /tmp/genesis --network-id 3 --node-info /tmp/genesis/root/node-info.json &&
-          echo "Signing root trust base..." &&
-          ubft trust-base sign --home /tmp/genesis/root --trust-base /tmp/genesis/trust-base.json
-        fi
-        echo "Starting root node..."
-        exec ubft root-node run --home /tmp/genesis/root --address "/ip4/0.0.0.0/tcp/8000" --trust-base /tmp/genesis/trust-base.json --rpc-server-address "0.0.0.0:8002"
-    `
-
-	req := testcontainers.ContainerRequest{
-		Image:         bftCoreImage,
-		ImagePlatform: "linux/amd64",
-		ExposedPorts:  []string{"8000/tcp", "8002/tcp"},
-		Entrypoint:    []string{"/busybox/sh", "-c"},
-		Cmd:           []string{cmdScript},
-		// The log line is only a coarse signal; waitForBFTRPC does the real
-		// readiness check before configuration upload.
-		WaitingFor: wait.ForLog("Starting root node"),
-	}
-
-	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
-	require.NoError(t, err, "failed to start bft-core root container")
-	t.Cleanup(func() {
-		if t.Failed() {
-			if rc, err := c.Logs(context.Background()); err == nil {
-				buf := new(bytes.Buffer)
-				_, _ = buf.ReadFrom(rc)
-				_ = rc.Close()
-				t.Logf("=== bft-core root container logs ===\n%s\n=== end ===", buf.String())
-			}
-		}
-		_ = c.Terminate(ctx)
-	})
-
-	host, err := c.Host(ctx)
-	require.NoError(t, err)
-	p2pMapped, err := c.MappedPort(ctx, "8000")
-	require.NoError(t, err)
-	restMapped, err := c.MappedPort(ctx, "8002")
-	require.NoError(t, err)
-
-	info := &bftRootInfo{
-		restURL: fmt.Sprintf("http://%s:%s", host, restMapped.Port()),
-		p2pAddr: fmt.Sprintf("%s:%s", host, p2pMapped.Port()),
-	}
-
-	info.trustBase = copyTrustBaseFromContainer(ctx, t, c, "/tmp/genesis/trust-base.json", 30*time.Second)
-	waitForBFTRPC(t, info.restURL, 30*time.Second)
-
-	// /ip4/ multiaddrs need a numeric IP, so translate "localhost".
-	nodes := info.trustBase.GetRootNodes()
-	require.NotEmpty(t, nodes, "trust base has no root nodes")
-	ipHost := host
-	if ipHost == "localhost" {
-		ipHost = "127.0.0.1"
-	}
-	info.bootstrapAddr = fmt.Sprintf("/ip4/%s/tcp/%s/p2p/%s", ipHost, p2pMapped.Port(), nodes[0].NodeID)
-
-	return info
-}
-
-// copyTrustBaseFromContainer reads the signed trust base JSON out of the
-// running container, retrying until init has finished writing it.
-func copyTrustBaseFromContainer(ctx context.Context, t *testing.T, c testcontainers.Container, path string, timeout time.Duration) bfttypes.RootTrustBase {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		rc, err := c.CopyFileFromContainer(ctx, path)
-		if err != nil {
-			lastErr = err
-			time.Sleep(200 * time.Millisecond)
-			continue
-		}
-		buf := new(bytes.Buffer)
-		if _, err := buf.ReadFrom(rc); err != nil {
-			_ = rc.Close()
-			lastErr = err
-			time.Sleep(200 * time.Millisecond)
-			continue
-		}
-		_ = rc.Close()
-		var tb bfttypes.RootTrustBaseV1
-		if err := json.Unmarshal(buf.Bytes(), &tb); err != nil {
-			lastErr = err
-			time.Sleep(200 * time.Millisecond)
-			continue
-		}
-		if len(tb.GetRootNodes()) > 0 && len(tb.Signatures) > 0 {
-			return &tb
-		}
-		lastErr = fmt.Errorf("trust base present but unsigned/empty (nodes=%d sigs=%d)",
-			len(tb.GetRootNodes()), len(tb.Signatures))
-		time.Sleep(200 * time.Millisecond)
-	}
-	t.Fatalf("timed out copying signed trust base from container: %v", lastErr)
-	return nil
 }
 
 // waitForBFTRPC polls /api/v1/roundInfo until the RPC server responds.
