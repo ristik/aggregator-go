@@ -411,6 +411,13 @@ func (p *Producer) commit(b *storage.ExecutedBlock, timestamp uint64, signers []
 			out.View = bytes.Clone(cr.PartitionView)
 		}
 	}
+	// The fixture commits each block immediately. Carry its seal into the
+	// next execution as the certified reference for the changed shards.
+	for k := range b.ShardState.Changed {
+		b.ShardState.States[k].Reference = rctypes.ShardReference{
+			Round: seal.RootChainRoundNumber, Time: seal.Timestamp, Epoch: seal.Epoch,
+		}
+	}
 	p.cur, p.seal = b, seal
 	return out, nil
 }

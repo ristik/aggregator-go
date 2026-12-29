@@ -2,6 +2,8 @@ module github.com/unicitynetwork/aggregator-go
 
 go 1.25.7
 
+toolchain go1.27.4
+
 require (
 	github.com/btcsuite/btcd/btcec/v2 v2.3.5
 	github.com/fxamacker/cbor/v2 v2.9.0

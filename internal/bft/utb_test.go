@@ -82,7 +82,8 @@ func woken(c *BFTClientImpl) bool {
 // signedResponse is a response for the client's shard whose certificate is signed by the given committee in the given epoch.
 func signedResponse(t *testing.T, epoch uint64, signers []utbtest.Member) *certification.CertificationResponse {
 	t.Helper()
-	tr := certification.TechnicalRecord{Round: 4, Epoch: epoch, Leader: "leader", StatHash: []byte{1}, FeeHash: []byte{1}}
+	// Only the root committee rotates in these fixtures. The shard remains at epoch zero.
+	tr := certification.TechnicalRecord{Round: 4, Epoch: 0, Leader: "leader", StatHash: []byte{1}, FeeHash: []byte{1}}
 	trHash, err := tr.Hash()
 	require.NoError(t, err)
 	uc := utbtest.CertificateWithTR(t, 5, epoch, 150, signers, trHash)
