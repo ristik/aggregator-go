@@ -15,6 +15,7 @@ import (
 	"github.com/unicitynetwork/bft-go-base/types"
 	"github.com/unicitynetwork/bft-go-base/types/hex"
 
+	"github.com/unicitynetwork/aggregator-go/internal/bft"
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/events"
 	"github.com/unicitynetwork/aggregator-go/internal/ha/state"
@@ -279,7 +280,7 @@ func newTestPrecollector(t *testing.T, stream chan *models.CertificationRequest,
 	if maxPerRound <= 0 {
 		maxPerRound = 10000
 	}
-	cp := newChildPrecollector(stream, nil, log, maxPerRound, nil, nil, "", nil)
+	cp := newChildPrecollector(stream, nil, log, maxPerRound, nil, "", nil)
 	return cp, smtInstance
 }
 
@@ -528,7 +529,6 @@ func TestChildPrecollector_AdvanceRound_FlushesPendingBatch(t *testing.T) {
 func TestChildPrecollector_AdvanceRoundStagesOneShotHandoff(t *testing.T) {
 	stream := make(chan *models.CertificationRequest, 200)
 	cp, smtInstance := newTestPrecollector(t, stream, 10000)
-	cp.blockNumber = api.NewBigIntFromUint64(12)
 	cp.proposalID = "proposal-12"
 
 	var stagedMu sync.Mutex
@@ -558,10 +558,9 @@ func TestChildPrecollector_AdvanceRoundStagesOneShotHandoff(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 
-	result, err := cp.AdvanceRound(1755000000)
+	result, err := cp.advance(api.NewBigIntFromUint64(12), 1755000000, bft.ProofMode{})
 	require.NoError(t, err)
 	require.True(t, result.recordsStaged)
-	require.EqualValues(t, 12, result.blockNumber.Uint64())
 	require.Len(t, result.commitments, 5)
 	require.Len(t, result.leaves, 5)
 
@@ -571,19 +570,6 @@ func TestChildPrecollector_AdvanceRoundStagesOneShotHandoff(t *testing.T) {
 	require.Equal(t, []string{"proposal-12"}, stagedProposalIDs)
 	require.Equal(t, []int{0}, stagedOffsets)
 	require.Equal(t, []int{5}, stagedCounts)
-}
-
-func TestValidatePrecollectorBlockNumberRejectsStagedMismatch(t *testing.T) {
-	preResult := &preCollectionResult{
-		recordsStaged: true,
-		blockNumber:   api.NewBigIntFromUint64(12),
-	}
-
-	require.NoError(t, validatePrecollectorBlockNumber(preResult, api.NewBigIntFromUint64(12)))
-	require.ErrorContains(t, validatePrecollectorBlockNumber(preResult, api.NewBigIntFromUint64(13)), "cannot start round 13")
-
-	preResult.recordsStaged = false
-	require.NoError(t, validatePrecollectorBlockNumber(preResult, api.NewBigIntFromUint64(13)))
 }
 
 func TestChildPrecollector_AdvanceRound_NoDropAcrossBoundary(t *testing.T) {
@@ -772,7 +758,7 @@ func TestChildPrecollector_AdvanceRoundFailsOnSnapshotAddError(t *testing.T) {
 	addErr := errors.New("snapshot hash mismatch")
 	childSnapshot := &precollectorErrorSnapshot{addErr: addErr}
 	baseSnapshot := &precollectorErrorSnapshot{forked: childSnapshot}
-	cp := newChildPrecollector(stream, nil, testLogger, 10000, nil, nil, "", nil)
+	cp := newChildPrecollector(stream, nil, testLogger, 10000, nil, "", nil)
 	t.Cleanup(cp.Stop)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -856,7 +842,7 @@ func TestPreCollectionReparenting(t *testing.T) {
 
 		// Start precollector from Round N's snapshot
 		stream := make(chan *models.CertificationRequest, 100)
-		cp := newChildPrecollector(stream, nil, testLogger, 10000, nil, nil, "", nil)
+		cp := newChildPrecollector(stream, nil, testLogger, 10000, nil, "", nil)
 		forked, err := roundNSnapshot.Fork(ctx)
 		require.NoError(t, err)
 		cp.Start(ctx, forked)
@@ -1223,7 +1209,6 @@ func TestStandalonePrecollectorGraceIncludesLateCommitment(t *testing.T) {
 		rm.logger,
 		rm.config.Processing.MaxCommitmentsPerRound,
 		rm.markProofsPending,
-		nil,
 		"",
 		nil,
 	)
@@ -1327,7 +1312,6 @@ func TestStartNextRoundFromPrecollectorDiscardsFailedPrecollector(t *testing.T) 
 		rm.logger,
 		rm.config.Processing.MaxCommitmentsPerRound,
 		rm.markProofsPending,
-		api.NewBigInt(big.NewInt(2)),
 		"failed-handoff-proposal",
 		func(context.Context, *api.BigInt, string, int, []*models.CertificationRequest) error {
 			return stageErr
@@ -1353,17 +1337,27 @@ func TestStartNextRoundFromPrecollectorDiscardsFailedPrecollector(t *testing.T) 
 		"failed precollector must be discarded on handoff fallback, not left blocking new precollectors")
 }
 
-func TestStartNextRoundFromPrecollectorDiscardsSnapshotOnSetCommitTargetError(t *testing.T) {
+type noSnapshotBackend struct {
+	smtbackend.Backend
+	err error
+}
+
+func (b noSnapshotBackend) CreateSnapshot(context.Context) (smtbackend.Snapshot, error) {
+	return nil, b.err
+}
+
+func TestStartNextRoundFromPrecollectorStartsAfreshOnSetCommitTargetError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	setTargetErr := errors.New("set target failed")
+	// The fallback collects on a new snapshot of the committed tree.
+	freshErr := errors.New("fresh snapshot")
 	nextSnapshot := &precollectorErrorSnapshot{}
 	handoffSnapshot := &precollectorErrorSnapshot{
 		forked:             nextSnapshot,
-		setCommitTargetErr: setTargetErr,
+		setCommitTargetErr: errors.New("set target failed"),
 	}
-	cp := newChildPrecollector(nil, nil, newTestLogger(t), 10000, nil, nil, "", nil)
+	cp := newChildPrecollector(nil, nil, newTestLogger(t), 10000, nil, "", nil)
 	cp.Start(ctx, handoffSnapshot)
 	t.Cleanup(cp.Stop)
 
@@ -1373,15 +1367,18 @@ func TestStartNextRoundFromPrecollectorDiscardsSnapshotOnSetCommitTargetError(t 
 			Storage:    config.StorageConfig{UseRedisForCommitments: true},
 			Sharding:   config.ShardingConfig{Mode: config.ShardingModeStandalone},
 		},
-		logger: newTestLogger(t),
+		logger:        newTestLogger(t),
+		smtBackend:    noSnapshotBackend{err: freshErr},
+		statusTracker: newStatusTracker(),
 	}
 	rm.precollector = cp
 
 	err := rm.StartNextRoundFromPrecollector(ctx, api.NewBigIntFromUint64(2), 1755000000)
 
-	require.ErrorIs(t, err, setTargetErr)
+	require.ErrorIs(t, err, freshErr)
 	require.Equal(t, 1, handoffSnapshot.discardCount)
-	require.Equal(t, 0, nextSnapshot.discardCount, "precollector still owns the next snapshot until Stop")
+	require.Equal(t, 1, nextSnapshot.discardCount)
+	require.Nil(t, rm.precollector)
 }
 
 func TestStandaloneActivePrecollectorLifecycle(t *testing.T) {

@@ -287,14 +287,9 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 		rm.roundMutex.RUnlock()
 
 		if cp != nil {
-			preResult, advErr := rm.advancePrecollectorForHandoff(cp, rm.lastReferenceTime())
+			preResult, advErr := rm.advancePrecollectorForHandoff(cp, nil, rm.lastReferenceTime())
 			if advErr == nil {
 				nextRound := api.NewBigInt(nextRoundNumber)
-				if err := validatePrecollectorBlockNumber(preResult, nextRound); err != nil {
-					preResult.snapshot.Discard(ctx)
-					rm.logger.WithContext(ctx).Error("Precollector block number mismatch.", "error", err.Error())
-					return err
-				}
 				if err := preResult.snapshot.SetCommitTarget(ctx, rm.smtBackend); err != nil {
 					preResult.snapshot.Discard(ctx)
 					rm.logger.WithContext(ctx).Error("Failed to set precollector commit target.", "error", err.Error())
