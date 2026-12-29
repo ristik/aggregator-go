@@ -17,8 +17,9 @@ import (
 
 type proofTestClient struct {
 	*ucLockClient
-	limit  int
-	proofs chan bft.ConsistencyProof
+	limit    int
+	limitErr error
+	proofs   chan bft.ConsistencyProof
 }
 
 func (c *proofTestClient) ProofMode() bft.ProofMode {
@@ -26,7 +27,7 @@ func (c *proofTestClient) ProofMode() bft.ProofMode {
 }
 
 func (c *proofTestClient) ProofLimit(uint64, uint64, []byte, uint64) (int, error) {
-	return c.limit, nil
+	return c.limit, c.limitErr
 }
 
 func (c *proofTestClient) CertificationRequestWithProof(ctx context.Context, block *models.Block, proof bft.ConsistencyProof) error {
@@ -143,4 +144,28 @@ func TestConsistencyProofRepeatRebuildsUnderNewSeal(t *testing.T) {
 	require.NotEqual(t, first.RootHash, second.RootHash)
 	require.Equal(t, proof.Bytes, (<-c.proofs).Bytes)
 	require.EqualValues(t, 1755000001, second.ReferenceTime)
+}
+
+func TestConsistencyProofStaleDuringPreparation(t *testing.T) {
+	rm, client, fatal := newSameRoundTestManager(t, "test_consistency_stale")
+	c := &proofTestClient{ucLockClient: client, limit: 1024, limitErr: bft.ErrStaleCertificationRound, proofs: make(chan bft.ConsistencyProof, 1)}
+	rm.bftClient = c
+	number := api.NewBigIntFromUint64(1)
+	rm.commitmentStream <- testCommitment(t)
+	// The client has seen the new seal but has yet to cancel this round.
+	require.NoError(t, rm.StartNewRound(t.Context(), number, 1755000000))
+	rm.roundWG.Wait()
+	select {
+	case event := <-fatal:
+		t.Fatalf("stale proposal stopped the manager: %v", event)
+	case <-client.sent:
+		t.Fatal("sent stale proposal")
+	default:
+	}
+	c.limitErr = nil
+	rm.commitmentStream <- testCommitment(t)
+	require.NoError(t, rm.StartNewRound(t.Context(), number, 1755000001))
+	block := requireProposalAtBoundary(t, client.sent, fatal)
+	require.EqualValues(t, 1755000001, block.ReferenceTime)
+	require.EqualValues(t, 1, (<-c.proofs).Count)
 }

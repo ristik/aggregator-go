@@ -1047,6 +1047,9 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 			tail, acceptedDrops, err := rm.prepareProof(ctx, round, append(proofDrops, dropped...))
 			if err != nil {
 				rm.roundMutex.Unlock()
+				if rm.dropStaleProposal(ctx, roundNumber, err) {
+					return nil
+				}
 				return err
 			}
 			if len(tail) != 0 {
@@ -1102,10 +1105,7 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 		"rootHash", rootHash.String())
 
 	if err := rm.proposeBlock(ctx, round, roundNumber, rootHash); err != nil {
-		if errors.Is(err, bft.ErrStaleCertificationRound) {
-			rm.logger.WithContext(ctx).Info("Dropping stale round proposal",
-				"roundNumber", roundNumber.String(),
-				"error", err.Error())
+		if rm.dropStaleProposal(ctx, roundNumber, err) {
 			return nil
 		}
 		return fmt.Errorf("failed to propose block: %w", err)
@@ -1120,6 +1120,14 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 		"commitments", commitmentCount)
 
 	return nil
+}
+
+func (rm *RoundManager) dropStaleProposal(ctx context.Context, number *api.BigInt, err error) bool {
+	if !errors.Is(err, bft.ErrStaleCertificationRound) {
+		return false
+	}
+	rm.logger.WithContext(ctx).Info("Dropping stale round proposal", "roundNumber", number.String(), "error", err.Error())
+	return true
 }
 
 // redisCommitmentStreamer uses StreamCertificationRequests to continuously stream commitments.
