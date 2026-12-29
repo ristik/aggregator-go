@@ -29,10 +29,14 @@ import (
 	mongoContainer "github.com/testcontainers/testcontainers-go/modules/mongodb"
 	redisContainer "github.com/testcontainers/testcontainers-go/modules/redis"
 	cmdbft "github.com/unicitynetwork/bft-core/cli/ubft/cmd"
+	"github.com/unicitynetwork/bft-core/core/network"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/handshake"
 	abcrypto "github.com/unicitynetwork/bft-go-base/crypto"
 	bfttypes "github.com/unicitynetwork/bft-go-base/types"
 	bfthex "github.com/unicitynetwork/bft-go-base/types/hex"
 
+	"github.com/unicitynetwork/aggregator-go/internal/bft"
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/events"
 	"github.com/unicitynetwork/aggregator-go/internal/gateway"
@@ -63,6 +67,14 @@ const (
 // Submission routing, block certification, and certified proof verification
 // via the public InclusionProofV2.Verify(req, vctx) are all asserted end-to-end.
 func TestBFTShardingE2E(t *testing.T) {
+	runBFTSharding(t, false)
+}
+
+func TestBFTConsistencyProofE2E(t *testing.T) {
+	runBFTSharding(t, true)
+}
+
+func runBFTSharding(t *testing.T, requireProof bool) {
 	ctx := t.Context()
 
 	ubft := buildBinary(t, os.Getenv("UBFT_BIN"), "github.com/unicitynetwork/bft-core/cli/ubft", "ubft")
@@ -79,9 +91,16 @@ func TestBFTShardingE2E(t *testing.T) {
 	shard0Conf := buildShardConf(t, sid0, shard0Keys)
 	shard1Conf := buildShardConf(t, sid1, shard1Keys)
 
+	if requireProof {
+		shard0Conf.PartitionParams = map[string]string{"proof_type": "aggregator_rsmt_v1"}
+		shard1Conf.PartitionParams = map[string]string{"proof_type": "aggregator_rsmt_v1"}
+	}
 	uploadShardConf(t, root.restURL, shard0Conf)
 	uploadShardConf(t, root.restURL, shard1Conf)
 
+	if requireProof {
+		checkMissingProof(t, root, sid0, shard0Keys)
+	}
 	// Each in-process aggregator needs its own libp2p listen port.
 	agg0 := startBFTShardAggregator(ctx, t, bftAggregatorOpts{
 		name:            "shard0",
@@ -381,16 +400,7 @@ func startBFTShardAggregator(ctx context.Context, t *testing.T, opts bftAggregat
 	tb, ok := opts.trustBase.(*bfttypes.RootTrustBaseV1)
 	require.True(t, ok, "trust base must be *RootTrustBaseV1 for inclusion in cfg.BFT.TrustBases")
 
-	keyConf := &cmdbft.KeyConf{
-		SigKey: cmdbft.Key{
-			Algorithm:  cmdbft.KeyAlgorithmSecp256k1,
-			PrivateKey: opts.keys.sigPriv,
-		},
-		AuthKey: cmdbft.Key{
-			Algorithm:  cmdbft.KeyAlgorithmSecp256k1,
-			PrivateKey: opts.keys.authPriv,
-		},
-	}
+	keyConf := opts.keys.keyConf()
 
 	cfg := &config.Config{
 		Server: config.ServerConfig{
@@ -542,4 +552,77 @@ func mustRPCCall(t *testing.T, url, method string, params interface{}) json.RawM
 	raw, err := rpcCall(url, method, params)
 	require.NoError(t, err, "%s failed", method)
 	return raw
+}
+
+func (keys *shardKeys) keyConf() *cmdbft.KeyConf {
+	return &cmdbft.KeyConf{
+		SigKey: cmdbft.Key{
+			Algorithm:  cmdbft.KeyAlgorithmSecp256k1,
+			PrivateKey: keys.sigPriv,
+		},
+		AuthKey: cmdbft.Key{
+			Algorithm:  cmdbft.KeyAlgorithmSecp256k1,
+			PrivateKey: keys.authPriv,
+		},
+	}
+
+}
+
+// Send a validly signed empty transition with no envelope before the aggregator starts.
+func checkMissingProof(t *testing.T, root *bftRootInfo, shard bfttypes.ShardID, keys *shardKeys) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cfg := config.BFTConfig{
+		KeyConf: keys.keyConf(), Address: "/ip4/127.0.0.1/tcp/0",
+		BootstrapAddresses: []string{root.bootstrapAddr}, BootstrapConnectRetry: 3, BootstrapConnectRetryDelay: 1,
+	}
+	pc, err := cfg.PeerConf()
+	require.NoError(t, err)
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	self, err := network.NewPeer(ctx, pc, log.Logger, nil)
+	require.NoError(t, err)
+	defer self.Close()
+	net, err := bft.NewLibP2PNetwork(ctx, self, log, bft.DefaultNetworkOptions)
+	require.NoError(t, err)
+	require.NoError(t, self.BootstrapConnect(ctx, log.Logger))
+	id, err := peer.Decode(root.trustBase.GetRootNodes()[0].NodeID)
+	require.NoError(t, err)
+	require.NoError(t, net.Send(ctx, handshake.Handshake{PartitionID: bftPartitionID, ShardID: shard, NodeID: keys.nodeID}, id))
+	receive := func() *certification.CertificationResponse {
+		select {
+		case msg := <-net.ReceivedChannel():
+			switch cr := msg.(type) {
+			case *certification.CertificationResponse:
+				return cr
+			case *certification.CertificationResponseV2:
+				return cr.Legacy()
+			case *certification.CertificationResponseV3:
+				return cr.Legacy()
+			}
+			t.Fatalf("unexpected response %T", msg)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return nil
+	}
+	cr := receive()
+	require.True(t, cr.IsAccepted())
+	ir := &bfttypes.InputRecord{
+		Version: 1, RoundNumber: cr.Technical.Round, Epoch: cr.Technical.Epoch,
+		PreviousHash: cr.UC.InputRecord.Hash, Hash: make([]byte, api.SiblingSize),
+		Timestamp: cr.UC.UnicitySeal.Timestamp, SummaryValue: []byte{},
+	}
+	if !bytes.Equal(ir.PreviousHash, ir.Hash) {
+		ir.BlockHash = ir.Hash
+	}
+	req := &certification.BlockCertificationRequest{PartitionID: bftPartitionID, ShardID: shard, NodeID: keys.nodeID, InputRecord: ir}
+	signer, err := cfg.KeyConf.Signer()
+	require.NoError(t, err)
+	require.NoError(t, req.Sign(signer))
+	require.NoError(t, net.Send(ctx, req, id))
+	refused := receive()
+	require.Equal(t, certification.CertStatusProofInvalid, refused.Status, refused.Message)
+	require.Equal(t, cr.UC.GetRoundNumber(), refused.UC.GetRoundNumber())
 }
