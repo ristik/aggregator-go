@@ -335,13 +335,12 @@ func main() {
 	}
 
 	// Initialize gateway server
-	server := gateway.NewServer(cfg, log, aggregatorService)
+	server := gateway.NewServer(cfg, log, aggregatorService, gateway.WithTrustBaseHistory(guard))
 	server.SetLongPoll(longPoll)
 
 	// The signed trust-base history (record version 2), when configured. An invalid configuration, or one that disagrees with the trust base the
 	// aggregator itself holds, stops the start; it never falls back to the version 1 trust bases.
 	if guard != nil {
-		server.SetTrustBaseHistory(guard)
 		go refreshTrustBaseHistory(ctx, log, guard.History())
 		epoch, id := guard.History().Tip()
 		log.WithComponent("main").Info("Serving the trust-base history", "network", guard.History().Network(), "genesisEpoch", guard.History().GenesisEpoch(),

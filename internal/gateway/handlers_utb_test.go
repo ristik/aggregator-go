@@ -67,8 +67,7 @@ func newUTBFixture(t *testing.T, cors bool, members, epochs, file int) *utbFixtu
 	hist, err := utb.Open(context.Background(), utb.LoadConfig{Path: utbtest.WriteFile(t, "b.cbor", chain.Bundle(t, file)), Pin: chain.Pin(t), Network: utbtest.Network}, store)
 	require.NoError(t, err)
 	svc := &utbService{}
-	srv := NewServer(cfg, log, svc)
-	srv.SetTrustBaseHistory(utb.NewGuard(hist, svc.GetLatestTrustBase))
+	srv := NewServer(cfg, log, svc, WithTrustBaseHistory(utb.NewGuard(hist, svc.GetLatestTrustBase)))
 	return &utbFixture{srv: srv, svc: svc, chain: chain, hist: hist, store: store}
 }
 
@@ -187,13 +186,13 @@ func TestCORSOnTheTrustBaseRoute(t *testing.T) {
 	}
 }
 
-func TestPutStaysAsItWasAndTheHistoryGrowsOnlyByAppend(t *testing.T) {
+func TestSignedHistoryHasNoPutAndGrowsOnlyByAppend(t *testing.T) {
 	f := newUTBFixture(t, false, 4, 5, 3) // the bundle stops at epoch 3 while the chain goes on
 	rec := httptest.NewRecorder()
 	f.srv.router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/trustbases", strings.NewReader("{")))
-	require.Equal(t, http.StatusBadRequest, rec.Code, "the V1 PUT handler still answers (malformed body)")
+	require.Equal(t, http.StatusNotFound, rec.Code)
 
-	// the aggregator's active authority moves to epoch 4 (PUT or the BFT admission): the held history is behind, not wrong. The verified prefix is
+	// the installed V1 authority moves to epoch 4: the held history is behind, not wrong. The verified prefix is
 	// served, NotYetAvailable beyond it, and readiness is degraded until an entry covers the epoch
 	f.svc.latest = f.chain.V1(4)
 	r, es := f.page(t, "/api/v1/trustbases")
@@ -262,6 +261,9 @@ func TestWithoutAHistoryTheRouteIsTheV1Route(t *testing.T) {
 	srv := NewServer(cfg, log, svc)
 
 	rec := httptest.NewRecorder()
+	srv.router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/trustbases", strings.NewReader("{")))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = httptest.NewRecorder()
 	srv.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/trustbases", nil))
 	require.Equal(t, http.StatusOK, rec.Code)
 	var v1 TrustBasesResponse
@@ -329,8 +331,7 @@ func TestTheLargestValidEntryIsServedOverHTTPAfterAppendAndRestartAgainstItsAuth
 	cfg.Server = config.ServerConfig{ConcurrencyLimit: 10}
 	cfg.Sharding.Mode = config.ShardingModeStandalone
 	svc := &utbService{latest: v1}
-	srv := NewServer(cfg, log, svc)
-	srv.SetTrustBaseHistory(utb.NewGuard(restarted, svc.GetLatestTrustBase))
+	srv := NewServer(cfg, log, svc, WithTrustBaseHistory(utb.NewGuard(restarted, svc.GetLatestTrustBase)))
 	f := &utbFixture{srv: srv, svc: svc}
 
 	r, es := f.page(t, "/api/v1/trustbases")

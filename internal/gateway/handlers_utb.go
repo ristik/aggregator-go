@@ -21,14 +21,12 @@ import (
 // maxTrustBaseQueryBytes bounds the query string of GET /api/v1/trustbases (five short fields).
 const maxTrustBaseQueryBytes = 1 << 10
 
-// SetTrustBaseHistory serves the Unicity Trust Base history (signed record version 2) on GET /api/v1/trustbases instead of the version 1 trust bases.
-// PUT and the aggregator's own version 1 trust base are untouched. With CORS enabled the route and its preflight carry the JSON-RPC route's headers
-// (a browser fetch loop needs them), advertising GET and OPTIONS only. Call it before Start.
-func (s *Server) SetTrustBaseHistory(g *utb.Guard) {
-	s.utb = g
-	if s.config.Server.EnableCORS {
-		s.router.OPTIONS("/api/v1/trustbases", s.trustBaseCORS, func(c *gin.Context) { c.Status(http.StatusOK) })
-	}
+// Option configures the gateway before routes are registered.
+type Option func(*Server)
+
+// WithTrustBaseHistory serves the signed history on GET and omits the V1 PUT route.
+func WithTrustBaseHistory(g *utb.Guard) Option {
+	return func(s *Server) { s.utb = g }
 }
 
 // trustBaseCORS is the CORS middleware of the history route; unlike the JSON-RPC route it answers the preflight itself.
@@ -39,20 +37,6 @@ func (s *Server) trustBaseCORS(c *gin.Context) {
 		return
 	}
 	c.Next()
-}
-
-// handleGetTrustBases serves the V2 history when configured and the version 1 trust bases otherwise.
-func (s *Server) handleGetTrustBases(v1 gin.HandlerFunc) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if s.utb == nil {
-			v1(c)
-			return
-		}
-		if s.config.Server.EnableCORS {
-			s.trustBaseCORS(c)
-		}
-		s.serveTrustBaseHistory(c)
-	}
 }
 
 // serveTrustBaseHistory answers GET /api/v1/trustbases?from=E[&to=E][&snapshotEnd=E&snapshotEntryId=0x..][&maxEntries=N] with the GetTrustBase response
