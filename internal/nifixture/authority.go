@@ -57,12 +57,6 @@ func (a *Authority) CertifyRoot(root []byte) (*types.UnicityCertificate, []byte,
 // CertifyRepeat certifies a timeout repeat of the previous state (the initial empty state when
 // nothing was certified before).
 func (a *Authority) CertifyRepeat() (*types.UnicityCertificate, []byte, error) {
-	// Core measures the timeout at the parent's timestamp.
-	a.round++
-	a.ts += 10
-	if _, err := a.prod.Next(ucfixture.BlockSpec{Round: a.round, Timestamp: a.ts}); err != nil {
-		return nil, nil, err
-	}
 	return a.next(ucfixture.Change{Shard: 0, Timeout: true})
 }
 

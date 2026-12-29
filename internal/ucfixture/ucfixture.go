@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
 	"github.com/unicitynetwork/bft-core/core/rootchain/consensus/storage"
@@ -284,6 +285,16 @@ func (p *Producer) Next(spec BlockSpec) (*Block, error) {
 		if c.Timeout {
 			req.CertReason = rctypes.T2Timeout
 			repeat[k] = si.IR.NewRepeatIR()
+			// Core checks T2 at the parent's timestamp. Model the elapsed
+			// interval for this execution without adding a fixture round.
+			seconds := uint64((sh.Config.T2Timeout-1)/time.Second) + 1
+			if !si.Reference.T2TimeElapsed(prevTimestamp, sh.Config.T2Timeout) {
+				if prevTimestamp < seconds {
+					return nil, errors.New("parent timestamp is too early for a timeout")
+				}
+				defer func(original uint64) { si.Reference.Time = original }(si.Reference.Time)
+				si.Reference.Time = prevTimestamp - seconds
+			}
 		} else {
 			if len(c.Hash) != sha256.Size {
 				return nil, errors.New("state hash must be 32 bytes")

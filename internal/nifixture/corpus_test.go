@@ -2,71 +2,53 @@ package nifixture
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"math/rand"
-	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/unicitynetwork/bft-go-base/types"
+
+	"github.com/unicitynetwork/aggregator-go/internal/consolidationcorpus"
+	"github.com/unicitynetwork/aggregator-go/pkg/api"
+	"github.com/unicitynetwork/aggregator-go/pkg/noninclusion"
 )
 
 const corpusDir = "../../testdata/non-inclusion/v2"
 
 func readCorpus(t *testing.T) Files {
 	t.Helper()
-	files := Files{}
-	require.NoError(t, filepath.Walk(corpusDir, func(p string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return err
-		}
-		rel, _ := filepath.Rel(corpusDir, p)
-		b, err := os.ReadFile(p)
-		files[filepath.ToSlash(rel)] = b
-		return err
-	}))
-	return files
-}
-
-// The committed corpus is exactly what the generator writes (regenerate deliberately).
-func TestCommittedCorpusIsTheGeneratorOutput(t *testing.T) {
-	var m struct {
-		Generator struct{ Commit string } `json:"generator"`
-	}
-	committed := readCorpus(t)
-	require.NoError(t, json.Unmarshal(committed["manifest.json"], &m))
-	gen, err := Generate(m.Generator.Commit)
+	files, err := consolidationcorpus.ReadDir(corpusDir)
 	require.NoError(t, err)
-	require.Equal(t, len(gen), len(committed))
-	for name, b := range gen {
-		require.Equal(t, string(b), string(committed[name]), name)
-	}
+	return Files(files)
 }
 
-func TestManifestChecksums(t *testing.T) {
-	files := readCorpus(t)
-	var m struct {
-		SHA256 map[string]string `json:"sha256"`
-	}
-	require.NoError(t, json.Unmarshal(files["manifest.json"], &m))
-	for name, b := range files {
-		if name == "manifest.json" {
-			continue
-		}
-		h := sha256.Sum256(b)
-		require.Equal(t, m.SHA256[name], hex.EncodeToString(h[:]), name)
-	}
-	require.Len(t, m.SHA256, len(files)-1)
+func TestFrozenCorpus(t *testing.T) {
+	checkCorpus(t, readCorpus(t))
 }
 
-// Every vector reproduces: the reference model rebuilds the tree, certificate, root and wrapper from the
-// leaves; the committed UC authenticates (for positives) and the verdict is the expected one.
-func TestVectorsAgreeWithTheReferenceModel(t *testing.T) {
-	files := readCorpus(t)
+func TestGeneratedCorpus(t *testing.T) {
+	generate := func() Files {
+		files, err := Generate("test")
+		require.NoError(t, err)
+		dir := filepath.Join(t.TempDir(), "corpus")
+		require.NoError(t, consolidationcorpus.Files(files).WriteNewDir(dir))
+		got, err := consolidationcorpus.ReadDir(dir)
+		require.NoError(t, err)
+		return Files(got)
+	}
+	first := generate()
+	require.Equal(t, first, generate())
+	checkCorpus(t, first)
+}
+
+func checkCorpus(t *testing.T, files Files) {
+	t.Helper()
+	require.NoError(t, consolidationcorpus.Files(files).CheckManifest())
 	var contexts map[string]Context
 	require.NoError(t, json.Unmarshal(files["contexts.json"], &contexts))
 	var positives, negatives int
@@ -81,6 +63,7 @@ func TestVectorsAgreeWithTheReferenceModel(t *testing.T) {
 		require.True(t, ok, name)
 		var tb types.RootTrustBase = decodeTB(t, files[c.TrustBaseBundle])
 		w, q := unhex(v.Wrapper), [32]byte(unhex(v.Query))
+		checkVerifier(t, v, c, tb, w, q)
 		verdict, snap := Verdict(w, q, c, tb)
 		want := expectedOf(verdict, snap, v.Query, v.Expected.Acceptable)
 		want.Verdict = "" // the intended classification is not part of the files
@@ -119,6 +102,62 @@ func TestVectorsAgreeWithTheReferenceModel(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, positives, 25)
 	require.GreaterOrEqual(t, negatives, 55)
+}
+
+// Exercise the public decoder and verifier as well as the independent model.
+func checkVerifier(t *testing.T, v Vector, c Context, tb types.RootTrustBase, wrapper []byte, query [32]byte) {
+	t.Helper()
+	shard, err := ShardFromBits(c.Shard)
+	require.NoError(t, err)
+	ctx := noninclusion.Context{
+		Shard: shard,
+		Resolver: func(*types.UnicitySeal) (types.RootTrustBase, error) { return tb, nil },
+	}
+	if c.ShardConfHash != "" {
+		ctx.ShardConfHash = unhex(c.ShardConfHash)
+	}
+	end, err := strconv.ParseUint(c.NextEpochStart, 10, 64)
+	require.NoError(t, err)
+	if end != 0 {
+		ctx.EpochEnd = func(*types.UnicitySeal) (uint64, bool, error) { return end, true, nil }
+	}
+	verifier, err := noninclusion.NewVerifier(ctx)
+	require.NoError(t, err)
+	var response api.GetNonInclusionProofResponseV1
+	if err := response.UnmarshalCBOR(wrapper); err != nil {
+		require.ErrorIs(t, err, api.ErrNonInclusionProofMalformed)
+		require.Equal(t, OutcomeRejected, v.Expected.Outcome, v.Name)
+		require.Contains(t, append(v.Expected.Acceptable, v.Expected.Rejection), noninclusion.RejectionMalformed, v.Name)
+		return
+	}
+	stateID := api.StateID(query[:])
+	proof, err := response.Proof.ForState(stateID)
+	require.NoError(t, err)
+	result, err := verifier.Verify(stateID, proof)
+	if v.Expected.Outcome == OutcomeRejected {
+		require.Error(t, err, v.Name)
+		require.Nil(t, result, v.Name)
+		require.Contains(t, append(v.Expected.Acceptable, v.Expected.Rejection), noninclusion.RejectionOf(err), v.Name)
+		return
+	}
+	require.NoError(t, err, v.Name)
+	require.Equal(t, v.Expected.Outcome, string(result.Outcome()), v.Name)
+	require.Equal(t, v.Expected.StateID, hx(result.StateID()), v.Name)
+	snap := result.Snapshot()
+	want := v.Expected.Snapshot
+	require.EqualValues(t, want.NetworkID, snap.NetworkID())
+	require.EqualValues(t, want.PartitionID, snap.PartitionID())
+	require.Equal(t, want.ShardID, snap.ShardID().String())
+	require.Equal(t, want.RootRound, dec(snap.RootRound()))
+	require.Equal(t, want.SealTimestampSeconds, dec(snap.SealTimestampSeconds()))
+	require.Equal(t, want.RootEpoch, dec(snap.RootEpoch()))
+	require.Equal(t, want.ShardRound, dec(snap.ShardRound()))
+	require.Equal(t, want.ShardEpoch, dec(snap.ShardEpoch()))
+	if want.StateRoot == nil {
+		require.True(t, snap.EmptyTree())
+	} else {
+		require.Equal(t, *want.StateRoot, hx(snap.StateRoot()))
+	}
 }
 
 // decodeTB opens an authority bundle: exactly one genesis entry, pinned by its own EntryID (the way a verifier opens it).
