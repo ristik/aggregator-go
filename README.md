@@ -277,6 +277,8 @@ make run
 
 ### BFT Configuration
 
+When a signed request with a consistency proof exceeds 64 MiB, the aggregator halves the ordered batch until it fits and can repeat that work in later rounds while the backlog persists.
+
 | Variable                            | Description                                                                         | Default                          |
 |-------------------------------------|-------------------------------------------------------------------------------------|----------------------------------|
 | `BFT_ENABLED`                       | Enables or disables the BFT client integration. With `false`, a standalone or parent node certifies its rounds with the BFT stub (tests only) and needs `BFT_ALLOW_STUB=true`. | `true`                           |
