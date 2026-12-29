@@ -252,6 +252,7 @@ func (smt *SparseMerkleTree) cloneBranch(branch branch) branch {
 
 // Branch interface for tree nodes
 type branch interface {
+	ProofBranch
 	calculateHash(hasher *api.DataHasher) []byte
 	getPath() *big.Int
 	isLeaf() bool

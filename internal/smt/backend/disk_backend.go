@@ -399,6 +399,10 @@ type DiskSnapshot struct {
 	target   *DiskBackend
 }
 
+func (s *DiskSnapshot) ConsistencyProof(ctx context.Context, accepted []ConsistencyLeaf, referenceTime uint64, maxBytes int) ([]byte, error) {
+	return s.snapshot.ConsistencyProof(ctx, accepted, referenceTime, maxBytes)
+}
+
 func (s *DiskSnapshot) BaseRoot() []byte { return hashBytes(s.snapshot.BaseRoot()) }
 
 func (s *DiskSnapshot) AddLeavesClassified(_ context.Context, inputs []LeafInput) (BatchApplyResult, error) {

@@ -791,6 +791,7 @@ func TestChildPrecollector_AdvanceRoundFailsOnSnapshotAddError(t *testing.T) {
 }
 
 type precollectorErrorSnapshot struct {
+	smtbackend.Snapshot
 	forked             smtbackend.Snapshot
 	addErr             error
 	setCommitTargetErr error
