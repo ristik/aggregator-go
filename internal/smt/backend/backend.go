@@ -85,12 +85,9 @@ type DiskBacked interface {
 }
 
 // ConsistencyLeaf pairs an accepted state ID with its raw transaction digest.
-type ConsistencyLeaf struct {
-	StateID         api.StateID
-	TransactionHash api.TransactionHash
-}
+type ConsistencyLeaf = smt.ConsistencyLeaf
 
-var ErrConsistencyProofTooLarge = errors.New("consistency proof exceeds byte limit")
+var ErrConsistencyProofTooLarge = smt.ErrConsistencyProofTooLarge
 
 type Snapshot interface {
 	// ConsistencyProof encodes all accepted leaves since BaseRoot, in any input order.
@@ -280,13 +277,10 @@ type MemorySnapshot struct {
 }
 
 func (s *MemorySnapshot) ConsistencyProof(ctx context.Context, accepted []ConsistencyLeaf, referenceTime uint64, maxBytes int) ([]byte, error) {
-	if maxBytes < 4 {
-		return nil, ErrConsistencyProofTooLarge
+	if s == nil || s.snapshot == nil || s.closed {
+		return nil, errors.New("memory SMT snapshot unavailable")
 	}
-	if len(accepted) == 0 {
-		return make([]byte, 4), nil
-	}
-	return nil, errors.New("consistency proof generator pending")
+	return s.snapshot.ConsistencyProof(ctx, accepted, referenceTime, maxBytes)
 }
 
 func (s *MemorySnapshot) BaseRoot() []byte { return cloneBytes(s.baseRoot) }

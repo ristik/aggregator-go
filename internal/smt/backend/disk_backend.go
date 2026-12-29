@@ -400,13 +400,7 @@ type DiskSnapshot struct {
 }
 
 func (s *DiskSnapshot) ConsistencyProof(ctx context.Context, accepted []ConsistencyLeaf, referenceTime uint64, maxBytes int) ([]byte, error) {
-	if maxBytes < 4 {
-		return nil, ErrConsistencyProofTooLarge
-	}
-	if len(accepted) == 0 {
-		return make([]byte, 4), nil
-	}
-	return nil, errors.New("consistency proof generator pending")
+	return s.snapshot.ConsistencyProof(ctx, accepted, referenceTime, maxBytes)
 }
 
 func (s *DiskSnapshot) BaseRoot() []byte { return hashBytes(s.snapshot.BaseRoot()) }
