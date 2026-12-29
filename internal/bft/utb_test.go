@@ -1,8 +1,10 @@
 package bft
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,20 +27,20 @@ import (
 )
 
 // threeEpochs is a client holding only the genesis of a three-epoch chain and an in-process root holding all three entries.
-func threeEpochs(t *testing.T, partition types.PartitionID) (*BFTClientImpl, *utb.History, *gettrustbase.Server, []fixtureMember, []byte, []byte) {
+func threeEpochs(t *testing.T, partition types.PartitionID) (*BFTClientImpl, *utb.History, *gettrustbase.Server, []utbtest.Member, []byte, []byte) {
 	t.Helper()
 	c, h, srv, _, j, e2raw, e3raw := threeEpochsWithGenesisMembers(t, partition)
 	return c, h, srv, j, e2raw, e3raw
 }
 
 // threeEpochsWithGenesisMembers is threeEpochs that also returns the genesis committee (the epoch 1 signers).
-func threeEpochsWithGenesisMembers(t *testing.T, partition types.PartitionID) (*BFTClientImpl, *utb.History, *gettrustbase.Server, []fixtureMember, []fixtureMember, []byte, []byte) {
+func threeEpochsWithGenesisMembers(t *testing.T, partition types.PartitionID) (*BFTClientImpl, *utb.History, *gettrustbase.Server, []utbtest.Member, []utbtest.Member, []byte, []byte) {
 	t.Helper()
 	const net types.NetworkID = 5
-	k, j, l := fixtureMembers(t, 4), fixtureMembers(t, 4), fixtureMembers(t, 4)
-	g := fixtureEntryOf(t, net, 1, 1, k, nil, nil)
-	e2 := fixtureEntryOf(t, net, 2, 100, j, g, k[:3])
-	e3 := fixtureEntryOf(t, net, 3, 200, l, e2, j[:3])
+	k, j, l := utbtest.NewMembers(t, 4), utbtest.NewMembers(t, 4), utbtest.NewMembers(t, 4)
+	g := utbtest.Entry(t, net, 1, 1, k, nil, nil)
+	e2 := utbtest.Entry(t, net, 2, 100, j, g, k[:3])
+	e3 := utbtest.Entry(t, net, 3, 200, l, e2, j[:3])
 	graw, err := g.MarshalCBOR()
 	require.NoError(t, err)
 	e2raw, err := e2.MarshalCBOR()
@@ -48,10 +50,8 @@ func threeEpochsWithGenesisMembers(t *testing.T, partition types.PartitionID) (*
 	gid, err := g.EntryID()
 	require.NoError(t, err)
 	h := openHistory(t, [][]byte{graw}, gid)
-	root := openHistory(t, [][]byte{graw, e2raw, e3raw}, gid)
 	srv, err := gettrustbase.NewServer(rawSource{raws: [][]byte{graw, e2raw, e3raw}, entries: []*types.RootTrustBaseV2{g, e2, e3}}, gettrustbase.Config{})
 	require.NoError(t, err)
-	_ = root
 
 	log, err := logger.New("warn", "text", "stdout", false)
 	require.NoError(t, err)
@@ -65,7 +65,7 @@ type countingFetcher struct {
 	calls int
 }
 
-func (f *countingFetcher) Page(ctx context.Context, id peer.ID, r *gettrustbase.Request) (*gettrustbase.Response, [][]byte, error) {
+func (f *countingFetcher) Page(ctx context.Context, id peer.ID, r *gettrustbase.Request) (*types.TrustBaseResponse, [][]byte, error) {
 	f.calls++
 	return f.inner.Page(ctx, id, r)
 }
@@ -80,13 +80,13 @@ func woken(c *BFTClientImpl) bool {
 }
 
 // signedResponse is a response for the client's shard whose certificate is signed by the given committee in the given epoch.
-func signedResponse(t *testing.T, epoch uint64, signers []fixtureMember) *certification.CertificationResponse {
+func signedResponse(t *testing.T, epoch uint64, signers []utbtest.Member) *certification.CertificationResponse {
 	t.Helper()
 	tr := certification.TechnicalRecord{Round: 4, Epoch: epoch, Leader: "leader", StatHash: []byte{1}, FeeHash: []byte{1}}
 	trHash, err := tr.Hash()
 	require.NoError(t, err)
-	uc := fixtureCertificateWithTR(t, 5, epoch, 150, signers, trHash)
-	cr := &certification.CertificationResponse{Partition: fixturePartition, UC: *uc, Technical: tr}
+	uc := utbtest.CertificateWithTR(t, 5, epoch, 150, signers, trHash)
+	cr := &certification.CertificationResponse{Partition: utbtest.Partition, UC: *uc, Technical: tr}
 	require.NoError(t, cr.IsValid())
 	return cr
 }
@@ -94,9 +94,9 @@ func signedResponse(t *testing.T, epoch uint64, signers []fixtureMember) *certif
 // The attached entries are an authority update: they are appended before the certificate is looked at and independently of its status, and a
 // certificate of the wrong committee advances nothing.
 func TestAttachedEntriesAreAppendedBeforeAndIndependentlyOfTheCertificate(t *testing.T) {
-	other := fixtureMembers(t, 4)
+	other := utbtest.NewMembers(t, 4)
 	for _, status := range []uint32{certification.CertStatusOK, certification.CertStatusRequestInvalid} {
-		c2, h2, _, _, e2raw, _ := threeEpochs(t, fixturePartition)
+		c2, h2, _, _, e2raw, _ := threeEpochs(t, utbtest.Partition)
 		cr := signedResponse(t, 2, other[:3]) // epoch 2 certified by a committee that is not epoch 2's
 		cr.Status = status
 		err := c2.handleCombinedResponse(context.Background(), cr, [][]byte{e2raw})
@@ -126,7 +126,7 @@ func TestABadAttachmentNeverCostsAValidCertificate(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			c, h, _, k, j, e2raw, e3raw := threeEpochsWithGenesisMembers(t, fixturePartition)
+			c, h, _, k, j, e2raw, e3raw := threeEpochsWithGenesisMembers(t, utbtest.Partition)
 			c.roundManager = &stubRoundManager{} // a valid certificate starts the next round
 			// the certificate is valid for the history as it stands after the valid prefix of the attachment
 			wantTip, cr := uint64(1), signedResponse(t, 1, k[:3])
@@ -144,11 +144,11 @@ func TestABadAttachmentNeverCostsAValidCertificate(t *testing.T) {
 
 // An entry that does not follow the held tip only wakes the catch-up worker; the message path never fetches.
 func TestAGapWakesTheWorkerAndNeverFetchesOnTheMessagePath(t *testing.T) {
-	c, h, srv, _, _, e3raw := threeEpochs(t, fixturePartition)
-	f := &countingFetcher{inner: &fixtureFetcher{Srv: srv}}
+	c, h, srv, _, _, e3raw := threeEpochs(t, utbtest.Partition)
+	f := &countingFetcher{inner: &utbtest.Fetcher{Srv: srv}}
 	c.trustBaseFetcher = f
 	// the response's own certificate is of the held epoch 1 (refused: not its committee), so only the gap can wake the worker
-	err := c.handleCombinedResponse(context.Background(), signedResponse(t, 1, fixtureMembers(t, 4)[:3]), [][]byte{e3raw})
+	err := c.handleCombinedResponse(context.Background(), signedResponse(t, 1, utbtest.NewMembers(t, 4)[:3]), [][]byte{e3raw})
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrEpochNotAdmitted)
 	require.Equal(t, uint64(1), tipOf(h))
@@ -159,11 +159,11 @@ func TestAGapWakesTheWorkerAndNeverFetchesOnTheMessagePath(t *testing.T) {
 // A certificate of an epoch the client does not hold is dropped and wakes the worker; the worker fetches the entry after the held tip from the roots and
 // the same certificate then verifies.
 func TestUnknownEpochIsDroppedThenCaughtUpByTheWorker(t *testing.T) {
-	c, h, srv, j, _, _ := threeEpochs(t, fixturePartition)
-	f := &countingFetcher{inner: &fixtureFetcher{Srv: srv}}
+	c, h, srv, j, _, _ := threeEpochs(t, utbtest.Partition)
+	f := &countingFetcher{inner: &utbtest.Fetcher{Srv: srv}}
 	c.trustBaseFetcher = f
-	uc := fixtureCertificate(t, 5, 2, 150, j[:3])
-	partition := fixturePartition
+	uc := utbtest.Certificate(t, 5, 2, 150, j[:3])
+	partition := utbtest.Partition
 
 	err := c.authn.beginIntake(context.Background()).verifyUC(uc, partition, types.ShardID{})
 	require.ErrorIs(t, err, ErrEpochNotAdmitted)
@@ -176,13 +176,13 @@ func TestUnknownEpochIsDroppedThenCaughtUpByTheWorker(t *testing.T) {
 	require.Equal(t, uint64(3), c.admittedHead.Load())
 	require.NoError(t, c.authn.beginIntake(context.Background()).verifyUC(uc, partition, types.ShardID{}))
 
-	uc.ShardConfHash = confHash(t, &types.PartitionDescriptionRecord{NetworkID: 5, PartitionID: partition, Epoch: 1})
+	uc.ShardConfHash = confHashOf(t, &types.PartitionDescriptionRecord{NetworkID: 5, PartitionID: partition, Epoch: 1})
 	require.ErrorContains(t, c.authn.beginIntake(context.Background()).verifyUC(uc, partition, types.ShardID{}), "invalid shard configuration hash")
 }
 
 // A response for another shard is refused before its certificate is looked at, so it never wakes the worker.
 func TestWrongShardNeverWakesTheWorker(t *testing.T) {
-	c, h, _, j, _, _ := threeEpochs(t, fixturePartition+1)
+	c, h, _, j, _, _ := threeEpochs(t, utbtest.Partition+1)
 	cr := signedResponse(t, 2, j[:3])
 	require.ErrorContains(t, c.handleCertificationResponse(context.Background(), cr), "wrong shard")
 	require.Equal(t, uint64(1), tipOf(h))
@@ -192,8 +192,8 @@ func TestWrongShardNeverWakesTheWorker(t *testing.T) {
 // A restart with a fresh store: the last certificate's epoch is not held and cannot be fetched, so the handshake greets the newest held committee
 // instead of failing, and that committee is admitted so its reply is accepted.
 func TestRestartWithAFreshStoreGreetsAndAdmitsTheNewestHeldCommittee(t *testing.T) {
-	c, h, _, j, _, _ := threeEpochs(t, fixturePartition)
-	c.luc.Store(fixtureCertificate(t, 5, 2, 150, j[:3])) // epoch 2, not held
+	c, h, _, j, _, _ := threeEpochs(t, utbtest.Partition)
+	c.luc.Store(utbtest.Certificate(t, 5, 2, 150, j[:3])) // epoch 2, not held
 
 	tb, err := c.handshakeAuthority(context.Background(), 2)
 	require.NoError(t, err)
@@ -216,7 +216,7 @@ func TestRestartWithAFreshStoreGreetsAndAdmitsTheNewestHeldCommittee(t *testing.
 
 // The held history is the whole authority source in UTB mode: version 1 trust bases are not consulted.
 func TestUTBModeNeverConsultsVersion1TrustBases(t *testing.T) {
-	c, _, _, _, _, _ := threeEpochs(t, fixturePartition)
+	c, _, _, _, _, _ := threeEpochs(t, utbtest.Partition)
 	_, err := c.trustBaseStore.GetByEpoch(context.Background(), 1)
 	require.Error(t, err)
 	_, err = utbIntake{c}.GetByEpochLocal(context.Background(), 9)
@@ -243,10 +243,10 @@ func (p *v1Counter) UTBHistory() UTBHistory {
 // The client never asks for a version 1 trust base while the history is the authority: not for an attachment, an accepted or refused certificate, an
 // unknown epoch, the worker's catch-up or the handshake.
 func TestTheClientNeverAsksForVersion1WhileTheHistoryIsTheAuthority(t *testing.T) {
-	c, h, srv, j, e2raw, _ := threeEpochs(t, fixturePartition)
+	c, h, srv, j, e2raw, _ := threeEpochs(t, utbtest.Partition)
 	counter := &v1Counter{TrustBaseProvider: NewUTBProvider(h)}
 	c.trustBaseStore = counter
-	c.trustBaseFetcher = &fixtureFetcher{Srv: srv}
+	c.trustBaseFetcher = &utbtest.Fetcher{Srv: srv}
 	c.roundManager = &stubRoundManager{}
 	ctx := context.Background()
 
@@ -261,9 +261,9 @@ func TestTheClientNeverAsksForVersion1WhileTheHistoryIsTheAuthority(t *testing.T
 // A response folds two consecutive entries (a handoff the client missed in between): both are appended in order in one message and the admitted head
 // follows the second.
 func TestAFoldedResponseAdmitsBothConsecutiveEntries(t *testing.T) {
-	c, h, _, _, e2raw, e3raw := threeEpochs(t, fixturePartition)
+	c, h, _, _, e2raw, e3raw := threeEpochs(t, utbtest.Partition)
 	c.roundManager = &stubRoundManager{}
-	err := c.handleCombinedResponse(context.Background(), signedResponse(t, 3, fixtureMembers(t, 4)[:3]), [][]byte{e2raw, e3raw})
+	err := c.handleCombinedResponse(context.Background(), signedResponse(t, 3, utbtest.NewMembers(t, 4)[:3]), [][]byte{e2raw, e3raw})
 	require.Error(t, err, "the certificate is of a committee that is not epoch 3's")
 	require.Equal(t, uint64(3), tipOf(h))
 	require.Equal(t, uint64(3), c.admittedHead.Load())
@@ -272,8 +272,8 @@ func TestAFoldedResponseAdmitsBothConsecutiveEntries(t *testing.T) {
 // A certificate of an epoch the history does not hold marks the history behind (a hint, nothing admitted), the worker catches it up from the roots, and
 // the catch-up outcome is recorded.
 func TestAnUnknownEpochCertificateMarksTheHistoryBehindUntilTheWorkerCatchesUp(t *testing.T) {
-	c, h, srv, j, _, _ := threeEpochs(t, fixturePartition)
-	c.trustBaseFetcher = &fixtureFetcher{Srv: srv}
+	c, h, srv, j, _, _ := threeEpochs(t, utbtest.Partition)
+	c.trustBaseFetcher = &utbtest.Fetcher{Srv: srv}
 	err := c.handleCertificationResponse(context.Background(), signedResponse(t, 3, j[:3]))
 	require.ErrorIs(t, err, ErrEpochNotAdmitted)
 	require.EqualValues(t, 2, h.Seen(), "the claim of epoch 3 is capped at the held tip + 1")
@@ -290,10 +290,10 @@ func TestAnUnknownEpochCertificateMarksTheHistoryBehindUntilTheWorkerCatchesUp(t
 // epoch's start and, once the successor is held, its retirement.
 func TestAuthenticatorUnderTheHeldHistory(t *testing.T) {
 	const net types.NetworkID = 5
-	k, j := fixtureMembers(t, 4), fixtureMembers(t, 4)
-	outsider := fixtureMembers(t, 1)[0]
-	g := fixtureEntryOf(t, net, 1, 1, k, nil, nil)
-	e2 := fixtureEntryOf(t, net, 2, 100, j, g, k[:3])
+	k, j := utbtest.NewMembers(t, 4), utbtest.NewMembers(t, 4)
+	outsider := utbtest.NewMembers(t, 1)[0]
+	g := utbtest.Entry(t, net, 1, 1, k, nil, nil)
+	e2 := utbtest.Entry(t, net, 2, 100, j, g, k[:3])
 	graw, err := g.MarshalCBOR()
 	require.NoError(t, err)
 	gid, err := g.EntryID()
@@ -301,12 +301,12 @@ func TestAuthenticatorUnderTheHeldHistory(t *testing.T) {
 	h := openHistory(t, [][]byte{graw}, gid)
 	a := newHistoryAuthenticator(net, utbAuthority{h})
 	verify := func(uc *types.UnicityCertificate) error {
-		return a.beginIntake(context.Background()).verifyUC(uc, fixturePartition, types.ShardID{})
+		return a.beginIntake(context.Background()).verifyUC(uc, utbtest.Partition, types.ShardID{})
 	}
 
-	require.NoError(t, verify(fixtureCertificate(t, net, 1, 50, k[:3])))
-	require.NoError(t, verify(fixtureCertificate(t, net, 1, 150, k[:3]))) // the newest held epoch accepts rounds >= its start until its successor is held
-	require.ErrorIs(t, verify(fixtureCertificate(t, net, 2, 150, j[:3])), ErrEpochNotAdmitted)
+	require.NoError(t, verify(utbtest.Certificate(t, net, 1, 50, k[:3])))
+	require.NoError(t, verify(utbtest.Certificate(t, net, 1, 150, k[:3]))) // the newest held epoch accepts rounds >= its start until its successor is held
+	require.ErrorIs(t, verify(utbtest.Certificate(t, net, 2, 150, j[:3])), ErrEpochNotAdmitted)
 
 	raw2, err := e2.MarshalCBOR()
 	require.NoError(t, err)
@@ -315,20 +315,20 @@ func TestAuthenticatorUnderTheHeldHistory(t *testing.T) {
 	require.False(t, gap)
 	require.Equal(t, 1, added)
 
-	require.NoError(t, verify(fixtureCertificate(t, net, 1, 50, k[:3])))  // a historical certificate verifies with its own committee
-	require.NoError(t, verify(fixtureCertificate(t, net, 2, 150, j[:3]))) // the new epoch with the new committee
-	require.NoError(t, verify(fixtureCertificate(t, net, 2, 100, j)))     // at the new start, all signers
+	require.NoError(t, verify(utbtest.Certificate(t, net, 1, 50, k[:3])))  // a historical certificate verifies with its own committee
+	require.NoError(t, verify(utbtest.Certificate(t, net, 2, 150, j[:3]))) // the new epoch with the new committee
+	require.NoError(t, verify(utbtest.Certificate(t, net, 2, 100, j)))     // at the new start, all signers
 	cases := []struct {
 		name string
 		uc   *types.UnicityCertificate
 		want string
 	}{
-		{"the retired committee after its successor started", fixtureCertificate(t, net, 1, 100, k[:3]), "retired"},
-		{"the old committee signing the new epoch", fixtureCertificate(t, net, 2, 150, k[:3]), "is not a member"},
-		{"before the epoch's start", fixtureCertificate(t, net, 2, 99, j[:3]), "before the start of epoch 2"},
-		{"below the weighted threshold", fixtureCertificate(t, net, 2, 150, j[:2]), "quorum not reached"},
-		{"an unknown extra signer", fixtureCertificate(t, net, 2, 150, append(j[:3:3], outsider)), "is not a member"},
-		{"another network", fixtureCertificate(t, net+1, 2, 150, j[:3]), "network"},
+		{"the retired committee after its successor started", utbtest.Certificate(t, net, 1, 100, k[:3]), "retired"},
+		{"the old committee signing the new epoch", utbtest.Certificate(t, net, 2, 150, k[:3]), "is not a member"},
+		{"before the epoch's start", utbtest.Certificate(t, net, 2, 99, j[:3]), "before the start of epoch 2"},
+		{"below the weighted threshold", utbtest.Certificate(t, net, 2, 150, j[:2]), "quorum not reached"},
+		{"an unknown extra signer", utbtest.Certificate(t, net, 2, 150, append(j[:3:3], outsider)), "is not a member"},
+		{"another network", utbtest.Certificate(t, net+1, 2, 150, j[:3]), "network"},
 	}
 	for _, c := range cases {
 		err := verify(c.uc)
@@ -336,9 +336,9 @@ func TestAuthenticatorUnderTheHeldHistory(t *testing.T) {
 		require.NotErrorIs(t, err, ErrEpochNotAdmitted, c.name)
 		require.ErrorContains(t, err, c.want, c.name)
 	}
-	require.ErrorIs(t, verify(fixtureCertificate(t, net, 3, 500, j[:3])), ErrEpochNotAdmitted)
+	require.ErrorIs(t, verify(utbtest.Certificate(t, net, 3, 500, j[:3])), ErrEpochNotAdmitted)
 
-	uc := fixtureCertificate(t, net, 2, 150, j[:3]) // a broken signature among valid ones fails the whole check
+	uc := utbtest.Certificate(t, net, 2, 150, j[:3]) // a broken signature among valid ones fails the whole check
 	for id, sig := range uc.UnicitySeal.Signatures {
 		bad := append(bfthex.Bytes(nil), sig...)
 		bad[3] ^= 1
@@ -350,7 +350,7 @@ func TestAuthenticatorUnderTheHeldHistory(t *testing.T) {
 
 // The routing targets gain the newest held committee only when it is newer than the certificate's epoch, and never lose the certificate's own.
 func TestRoutingAddsTheNewestHeldCommitteeOnlyWhenNewer(t *testing.T) {
-	c, h, _, _, e2raw, e3raw := threeEpochs(t, fixturePartition)
+	c, h, _, _, e2raw, e3raw := threeEpochs(t, utbtest.Partition)
 	pick := randomPicker(16)
 	g, err := h.Committee(1)
 	require.NoError(t, err)
@@ -375,10 +375,10 @@ func TestRoutingAddsTheNewestHeldCommitteeOnlyWhenNewer(t *testing.T) {
 // authority) and the hash for version 1.
 func TestAuthorityDigestIdentifiesTheEntryNotItsWitness(t *testing.T) {
 	const net types.NetworkID = 5
-	k, j := fixtureMembers(t, 4), fixtureMembers(t, 4)
-	g := fixtureEntryOf(t, net, 1, 1, k, nil, nil)
-	e2 := fixtureEntryOf(t, net, 2, 100, j, g, k[:3])
-	e2all := fixtureEntryOf(t, net, 2, 100, j, g, k) // same unsigned entry, another valid signature subset
+	k, j := utbtest.NewMembers(t, 4), utbtest.NewMembers(t, 4)
+	g := utbtest.Entry(t, net, 1, 1, k, nil, nil)
+	e2 := utbtest.Entry(t, net, 2, 100, j, g, k[:3])
+	e2all := utbtest.Entry(t, net, 2, 100, j, g, k) // same unsigned entry, another valid signature subset
 	d2, err := authorityDigest(e2)
 	require.NoError(t, err)
 	d2all, err := authorityDigest(e2all)
@@ -400,9 +400,9 @@ func TestAnAttachmentWhichAddsNothingIsLoggedAtDebug(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "agg.log")
 	lg, err := logger.NewWithConfig(logger.LogConfig{Level: "debug", Format: "json", Output: "stdout", EnableJSON: true, FilePath: logFile})
 	require.NoError(t, err)
-	c, h, _, _, e2raw, _ := threeEpochs(t, fixturePartition)
+	c, h, _, _, e2raw, _ := threeEpochs(t, utbtest.Partition)
 	c.logger = lg
-	cr := signedResponse(t, 1, fixtureMembers(t, 4)[:3])
+	cr := signedResponse(t, 1, utbtest.NewMembers(t, 4)[:3])
 	_ = c.handleCombinedResponse(context.Background(), cr, [][]byte{e2raw}) // new: appended
 	require.Equal(t, uint64(2), tipOf(h))
 	_ = c.handleCombinedResponse(context.Background(), cr, [][]byte{e2raw}) // the same entry again: nothing added
@@ -464,10 +464,76 @@ func openHistory(t *testing.T, raws [][]byte, pin [types.TrustBaseV2IDLen]byte) 
 	return h
 }
 
+type pollFetcher struct {
+	gettrustbase.Fetcher
+	peer   peer.ID
+	fault  string
+	cancel context.CancelFunc
+}
+
+func (f pollFetcher) Page(ctx context.Context, id peer.ID, req *gettrustbase.Request) (*types.TrustBaseResponse, [][]byte, error) {
+	if id != f.peer {
+		return f.Fetcher.Page(ctx, id, req)
+	}
+	switch f.fault {
+	case "offline":
+		return nil, nil, errors.New("offline")
+	case "cancelled":
+		f.cancel()
+		return nil, nil, ctx.Err()
+	case "conflict":
+		resp, entries, err := f.Fetcher.Page(ctx, id, req)
+		resp.EndEntryID = make([]byte, types.TrustBaseV2IDLen)
+		return resp, entries, err
+	case "gap":
+		resp, entries, err := f.Fetcher.Page(ctx, id, req)
+		resp.EffectiveEnd = req.FromEpoch
+		return resp, entries, err
+	default:
+		return &types.TrustBaseResponse{Network: req.Network, Status: types.TrustBaseStatusOK, FromEpoch: req.FromEpoch}, [][]byte{{0xff}}, nil
+	}
+}
+
+func TestPollRecordsCoherentAnswersAndPreservesFailures(t *testing.T) {
+	for _, fault := range []string{"offline", "cancelled", "conflict", "gap", "invalid entry"} {
+		t.Run(fault, func(t *testing.T) {
+			c, h, srv, _, second, third := threeEpochs(t, utbtest.Partition)
+			_, _, err := h.Ingest(t.Context(), [][]byte{second, third})
+			require.NoError(t, err)
+			h.NoteSeen(4)
+			var out bytes.Buffer
+			c.logger = &logger.Logger{Logger: slog.New(slog.NewJSONHandler(&out, nil))}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			peers := c.utbPeers()
+			c.trustBaseFetcher = pollFetcher{Fetcher: &utbtest.Fetcher{Srv: srv}, peer: peers[len(peers)-1], fault: fault, cancel: cancel}
+			_, err = (utbIntake{c}).AdmitNext(ctx)
+			feedErr, at, ok := h.FeedStatus()
+			switch fault {
+			case "offline":
+				require.ErrorIs(t, err, ErrNextEpochNotFetched)
+				require.NoError(t, feedErr)
+				require.False(t, at.IsZero() || ok.IsZero())
+				require.Zero(t, h.Seen())
+				require.NotContains(t, out.String(), `"level":"WARN"`)
+			case "cancelled":
+				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, at.IsZero())
+				require.EqualValues(t, 4, h.Seen())
+				require.NotContains(t, out.String(), `"level":"WARN"`)
+			default:
+				require.Error(t, feedErr)
+				require.EqualValues(t, 4, h.Seen())
+				require.Contains(t, out.String(), `"level":"WARN"`)
+			}
+		})
+	}
+}
+
 // A quiet shard receives no attachments: the poll alone wakes the one catch-up worker, which fetches from the held tip.
 func TestThePollWakesTheWorkerOnAQuietShard(t *testing.T) {
-	c, h, srv, _, _, _ := threeEpochs(t, fixturePartition)
-	f := &countingFetcher{inner: &fixtureFetcher{Srv: srv}}
+	c, h, srv, _, _, _ := threeEpochs(t, utbtest.Partition)
+	f := &countingFetcher{inner: &utbtest.Fetcher{Srv: srv}}
 	c.trustBaseFetcher = f
 	c.ensureIntake()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -487,8 +553,8 @@ func TestPollDelayIsJitteredWithinTwentyPercent(t *testing.T) {
 
 // A forged certificate of a huge epoch marks the history behind only until the next catch-up in which the roots have nothing newer; it never sticks.
 func TestAForgedCertificateEpochDoesNotLeaveTheHistoryBehindForGood(t *testing.T) {
-	c, h, srv, j, _, _ := threeEpochs(t, fixturePartition)
-	c.trustBaseFetcher = &fixtureFetcher{Srv: srv}
+	c, h, srv, j, _, _ := threeEpochs(t, utbtest.Partition)
+	c.trustBaseFetcher = &utbtest.Fetcher{Srv: srv}
 	g := utb.NewGuard(h, func(context.Context) (*types.RootTrustBaseV1, error) { return nil, interfaces.ErrTrustBaseNotFound })
 	ctx := context.Background()
 	c.catchup.runOnce(ctx) // the roots hold three epochs

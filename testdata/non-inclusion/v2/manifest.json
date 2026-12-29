@@ -639,9 +639,9 @@
   "corpus": "non-inclusion",
   "generator": {
     "command": "UC_FIXTURE_AGGREGATOR_COMMIT=\u003ccommit\u003e go run ./cmd/gen-ni-fixtures -out testdata/non-inclusion/v2",
-    "commit": "8e5fbcb36f346df207e80b61e6598dabe0a17458",
+    "commit": "94d75a2a328a90b6071e1b648abeef2cc8ade68c",
     "modules": {
-      "github.com/unicitynetwork/bft-core": "v1.1.1-0.20261107234634-f94b4b410059",
+      "github.com/unicitynetwork/bft-core": "v1.1.1-0.20261109164040-53be38dab1f2",
       "github.com/unicitynetwork/bft-go-base": "v1.2.0"
     }
   },

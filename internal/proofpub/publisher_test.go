@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -545,4 +547,134 @@ func Test_Notify_OnlyForInvalidationAndLateMaterial(t *testing.T) {
 	var nilPub *proofpub.Publisher
 	nilPub.SetNotify(func() { t.Fatal("nil publisher") })
 	nilPub.InvalidateLatest(nil)
+}
+
+// ---- deferred stored views: publish first, then resolve, then attach, whatever order the resolution finishes in
+
+// Hold the callback past hand-back so the catalog can change before it runs.
+type heldConfigs struct {
+	calls       int
+	stillNeeded func() bool
+	resume      func()
+}
+
+func (c *heldConfigs) PendingViewConfigs(_ []byte, _ *types.UnicityCertificate, _ types.SealVerifier, needed func() bool, resolved func()) bool {
+	c.calls++
+	c.stillNeeded, c.resume = needed, resolved
+	return true
+}
+
+func TestLateStoredViewCallbackDoesNotRequeue(t *testing.T) {
+	for _, change := range []string{"evicted", "filled"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			base := prooftest.New(t, 2, 1, prooftest.Hash("x"), 80)
+			e := newEnv(t, base)
+			root := commit(t, e.b, 1, 0, 20)
+			block, f := finalizedBlock(t, 1, root, 80, true)
+			sibling := base.View.Leaves[1].ShardID
+			base.Topo.ShardConfHashes[sibling.Key()] = prooftest.Hash("older pin")
+			pins := base.Provider(t)
+			pins.SetFollowing(map[string]bool{sibling.Key(): true})
+			pins.SetKnown(func(types.ShardID, []byte) bool { return false })
+			log, err := logger.New("error", "json", "", false)
+			require.NoError(t, err)
+			pub := proofpub.New(e.cat, e.b, pins, log)
+			pub.SetSealVerifier(f.Verifier())
+			cfg := &heldConfigs{}
+			pub.SetViewConfigs(cfg)
+			pub.EnsurePublishedAtStartup(ctx, block)
+			require.Equal(t, 1, cfg.calls)
+			require.True(t, cfg.stillNeeded())
+			digest := sha256.Sum256(block.UnicityCertificate)
+			id, _, ok := e.cat.ViewForDigest(digest)
+			require.True(t, ok)
+
+			if change == "evicted" {
+				// Repeat the same block until just its original certification falls out.
+				var repeat *models.Block
+				for i := range proofview.DefaultLimits().MaxAttachmentsPerView {
+					repeat, _ = finalizedBlock(t, 1, root, 81+uint64(i), false)
+					require.NoError(t, e.cat.AttachCertification(ctx, id, root, proofview.Certification{UC: repeat.UnicityCertificate}))
+				}
+				_, _, ok = e.cat.ViewForDigest(digest)
+				require.False(t, ok)
+				require.True(t, e.cat.NeedsPartitionView(id, root, sha256.Sum256(repeat.UnicityCertificate)))
+			} else {
+				require.NoError(t, e.cat.AttachCertification(ctx, id, root, proofview.Certification{UC: block.UnicityCertificate, PartitionView: f.Raw}))
+				got, ok := e.cat.PartitionViewForDigest(digest)
+				require.True(t, ok)
+				require.Equal(t, f.Raw, got)
+			}
+			require.False(t, cfg.stillNeeded())
+			cfg.resume() // the old pin still fails validation, so an unguarded callback would register again
+			require.Equal(t, 1, cfg.calls)
+		})
+	}
+}
+
+type flipConfigs struct {
+	known     *atomic.Bool
+	syncRun   bool // run the callback during registration, before PendingViewConfigs returns
+	reportNo  bool // the last dependency became known while registering: report that nothing is pending
+	callbacks atomic.Int32
+}
+
+func (c *flipConfigs) PendingViewConfigs(_ []byte, _ *types.UnicityCertificate, _ types.SealVerifier, _ func() bool, whenResolved func()) bool {
+	c.known.Store(true)
+	if c.reportNo {
+		return false
+	}
+	c.callbacks.Add(1)
+	if c.syncRun {
+		whenResolved()
+	} else {
+		go whenResolved()
+	}
+	return true
+}
+
+func TestADeferredViewIsAttachedWhateverOrderTheResolutionFinishesIn(t *testing.T) {
+	for name, cfg := range map[string]*flipConfigs{
+		"callback before the registration returns": {syncRun: true},
+		"callback after": {},
+		"the last dependency became known while registering": {reportNo: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var known atomic.Bool
+			cfg.known = &known
+			base := prooftest.New(t, 2, 1, prooftest.Hash("x"), 80)
+			e := newEnv(t, base)
+			root := commit(t, e.b, 1, 0, 20)
+			order, err := types.CanonicalShardOrder(prooftest.New(t, 2, 1, root, 80).Topo.Scheme)
+			require.NoError(t, err)
+			changed := prooftest.Hash("the successor configuration of shard 0")
+			f := prooftest.NewWithConfs(t, prooftest.Partition, 2, 1, root, 80, map[string][]byte{order[0].Key(): changed})
+			ucBytes, err := types.Cbor.Marshal(f.UC)
+			require.NoError(t, err)
+			block := models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "mainnet", api.NewHexBytes(root), api.NewHexBytes(prooftest.Hash("prev")), api.NewHexBytes(ucBytes), 1)
+			block.Finalized = true
+			block.PartitionView = api.NewHexBytes(f.Raw)
+
+			// the operator's pin of shard 0 is the old configuration and follows; a hash is accepted once the resolver says it knows it
+			pins := base.Provider(t)
+			pins.SetFollowing(map[string]bool{order[0].Key(): true})
+			pins.SetKnown(func(types.ShardID, []byte) bool { return known.Load() })
+			log, err := logger.New("error", "json", "", false)
+			require.NoError(t, err)
+			pub := proofpub.New(e.cat, e.b, pins, log)
+			pub.SetSealVerifier(f.Verifier())
+			pub.SetViewConfigs(cfg)
+
+			pub.EnsurePublishedAtStartup(t.Context(), block)
+			require.Eventually(t, func() bool {
+				l, err := e.cat.AcquireLatest(t.Context())
+				if err != nil {
+					return false
+				}
+				defer l.Release()
+				return bytes.Equal(l.PartitionView(), f.Raw)
+			}, 5*time.Second, 5*time.Millisecond, "the sidecar is attached to the block that was published first")
+		})
+	}
 }

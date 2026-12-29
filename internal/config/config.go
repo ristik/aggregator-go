@@ -45,11 +45,10 @@ type CommitmentCountConfig struct {
 	Enabled bool `mapstructure:"enabled"` // COMMITMENT_COUNT_ENABLED
 }
 
-// UTBConfig serves the Unicity Trust Base history (signed record version 2) on GET /api/v1/trustbases from a bundle file. Off unless both the file and
-// the genesis pin are set; then GET serves the history and an invalid configuration stops the start (it never falls back to the version 1 trust bases).
-// PUT /api/v1/trustbases and the aggregator's own version 1 trust base are unchanged and do not update the file: a new authority needs a verified
-// replacement bundle and a restart.
+// UTBConfig starts a signed history from a pinned bundle or a single genesis entry.
+// The shared store retains later entries across restarts.
 type UTBConfig struct {
+	GenesisFile string `mapstructure:"genesis_file"` // UTB_GENESIS_FILE
 	// BundleFile is the release bundle (tag 39015), unicity-trustbase.<network>.cbor.
 	BundleFile string `mapstructure:"bundle_file"` // UTB_BUNDLE_FILE
 	// GenesisID is the pinned EntryID of the genesis entry, 0x-prefixed hex, from authenticated operator configuration.
@@ -60,13 +59,15 @@ type UTBConfig struct {
 }
 
 // Enabled reports whether the V2 history is configured.
-func (c UTBConfig) Enabled() bool { return c.BundleFile != "" || c.GenesisID != "" }
+func (c UTBConfig) Enabled() bool {
+	return c.BundleFile != "" || c.GenesisFile != "" || c.GenesisID != ""
+}
 
 // Pin decodes the genesis pin.
 func (c UTBConfig) Pin() ([32]byte, error) {
 	var pin [32]byte
 	b, err := hex.DecodeString(strings.TrimPrefix(c.GenesisID, "0x"))
-	if err != nil || len(b) != len(pin) {
+	if !strings.HasPrefix(c.GenesisID, "0x") || err != nil || len(b) != len(pin) {
 		return pin, fmt.Errorf("UTB_GENESIS_ID must be 0x followed by 64 hex digits")
 	}
 	copy(pin[:], b)
@@ -374,11 +375,6 @@ type BFTConfig struct {
 	ShardConf  *types.PartitionDescriptionRecord `mapstructure:"shard_conf"`
 	TrustBases []types.RootTrustBaseV1           `mapstructure:"trust_bases"`
 
-	// NextShardConf is the OPTIONAL next configuration of the shard (BFT_NEXT_SHARD_CONF_FILE), the
-	// successor of ShardConf. Certificates committing to either are accepted, so the shard can switch
-	// to it at its epoch start with no restart at that moment. Only its hash is used.
-	NextShardConf *types.PartitionDescriptionRecord `mapstructure:"next_shard_conf"`
-
 	// ConsolidationShards is an OPTIONAL independently pinned topology (every shard with its
 	// admitted configuration hash) which partition view sidecars must additionally match.
 	// It is a stricter policy, not a prerequisite: without it views are authenticated by the
@@ -406,10 +402,14 @@ type BFTConfig struct {
 
 	// BFT node REST api address
 	RPCAddress string `mapstructure:"rpc_address"`
+	// ShardConfCheckpointFile persists the newest shard configuration an accepted certificate committed to (a validator-registry kind 6 or 8
+	// change), with that certificate, so a restart resumes from it ("": not persisted; BFT_SHARD_CONF_CHECKPOINT_FILE)
+	ShardConfCheckpointFile string `mapstructure:"shard_conf_checkpoint_file"`
 }
 
 // ConsolidationShard is one shard of the trusted consolidation topology.
 type ConsolidationShard struct {
+	Follow     bool          `json:"follow,omitempty"`
 	ShardID    types.ShardID `json:"shardId"`
 	ConfigHash string        `json:"configHash"` // hex SHA-256 of the shard's PartitionDescriptionRecord
 }
@@ -430,6 +430,10 @@ func (c *BFTConfig) Validate() error {
 
 // Load loads configuration from environment variables with defaults
 func Load() (*Config, error) {
+	if _, set := os.LookupEnv("BFT_NEXT_SHARD_CONF_FILE"); set {
+		return nil, errors.New("BFT_NEXT_SHARD_CONF_FILE is no longer supported. Set BFT_RPC_ADDRESS to follow changes from the root, or use BFT_SHARD_CONF_FILE alone for a fixed pin")
+	}
+
 	config := &Config{
 		Chain: ChainConfig{
 			ID:      getEnvOrDefault("CHAIN_ID", "unicity"),
@@ -577,7 +581,8 @@ func Load() (*Config, error) {
 		Enabled:                    getEnvBoolOrDefault("BFT_ENABLED", true),
 		AllowStub:                  getEnvBoolOrDefault("BFT_ALLOW_STUB", false),
 		Address:                    getEnvOrDefault("BFT_ADDRESS", "/ip4/0.0.0.0/tcp/9000"),
-		RPCAddress:                 getEnvOrDefault("BFT_RPC_ADDRESS", "http://127.0.0.1:8002"),
+		RPCAddress:                 strings.TrimSpace(os.Getenv("BFT_RPC_ADDRESS")),
+		ShardConfCheckpointFile:    getEnvOrDefault("BFT_SHARD_CONF_CHECKPOINT_FILE", "bft-config/shard-conf-checkpoint.json"),
 		AnnounceAddresses:          strings.Split(getEnvOrDefault("BFT_ANNOUNCE_ADDRESSES", ""), ","),
 		BootstrapAddresses:         strings.Split(getEnvOrDefault("BFT_BOOTSTRAP_ADDRESSES", ""), ","),
 		BootstrapConnectRetry:      getEnvIntOrDefault("BFT_BOOTSTRAP_CONNECT_RETRY", 3),
@@ -586,19 +591,20 @@ func Load() (*Config, error) {
 		InactivityTimeout:          getEnvDurationOrDefault("BFT_INACTIVITY_TIMEOUT", "5s"),
 		UTBPollInterval:            getEnvDurationOrDefault("UTB_POLL_INTERVAL", "30s"),
 	}
+	expectedNetwork, err := parseExpectedNetwork(os.Getenv("UTB_EXPECTED_NETWORK"))
+	if err != nil {
+		return nil, err
+	}
+	config.UTB = UTBConfig{
+		BundleFile:      getEnvOrDefault("UTB_BUNDLE_FILE", ""),
+		GenesisFile:     getEnvOrDefault("UTB_GENESIS_FILE", ""),
+		GenesisID:       getEnvOrDefault("UTB_GENESIS_ID", ""),
+		ExpectedNetwork: expectedNetwork,
+	}
 	if config.BFT.Enabled {
 		config.BFT.KeyConf = config.Signing.KeyConf
 		if err := loadConf(getEnvOrDefault("BFT_SHARD_CONF_FILE", "bft-config/shard-conf-7_0.json"), &config.BFT.ShardConf); err != nil {
 			return nil, fmt.Errorf("failed to load shard configuration: %w", err)
-		}
-		if f := getEnvOrDefault("BFT_NEXT_SHARD_CONF_FILE", ""); f != "" {
-			if err := loadConf(f, &config.BFT.NextShardConf); err != nil {
-				return nil, fmt.Errorf("failed to load the next shard configuration: %w", err)
-			}
-			if config.BFT.NextShardConf == nil {
-				// A file holding JSON null loads as no configuration and would skip the successor check.
-				return nil, fmt.Errorf("the next shard configuration file %s holds no configuration", f)
-			}
 		}
 		if f := getEnvOrDefault("BFT_CONSOLIDATION_TOPOLOGY_FILE", ""); f != "" {
 			if err := loadConf(f, &config.BFT.ConsolidationShards); err != nil {
@@ -606,6 +612,9 @@ func Load() (*Config, error) {
 			}
 		}
 		trustBaseFiles := strings.Split(getEnvOrDefault("BFT_TRUST_BASE_FILES", "bft-config/trust-base.json"), ",")
+		if config.UTB.Enabled() && os.Getenv("BFT_TRUST_BASE_FILES") == "" {
+			trustBaseFiles = nil
+		}
 		config.BFT.TrustBases = make([]types.RootTrustBaseV1, 0, len(trustBaseFiles))
 		for _, file := range trustBaseFiles {
 			trustBaseV1 := types.RootTrustBaseV1{}
@@ -616,18 +625,11 @@ func Load() (*Config, error) {
 		}
 	}
 
-	expectedNetwork, err := parseExpectedNetwork(os.Getenv("UTB_EXPECTED_NETWORK"))
-	if err != nil {
-		return nil, err
-	}
-	config.UTB = UTBConfig{
-		BundleFile:      getEnvOrDefault("UTB_BUNDLE_FILE", ""),
-		GenesisID:       getEnvOrDefault("UTB_GENESIS_ID", ""),
-		ExpectedNetwork: expectedNetwork,
-	}
-
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("config validation failed: %w", err)
+	}
+	if config.BFT.Enabled && !config.UTB.Enabled() && config.BFT.RPCAddress == "" {
+		fmt.Fprintln(os.Stderr, "WARNING: BFT_RPC_ADDRESS is unset. In V1 mode the node cannot fetch the next trust base and will stop certifying at the next root epoch unless it is already installed.")
 	}
 
 	return config, nil
@@ -660,8 +662,8 @@ func (c *Config) Validate() error {
 	}
 
 	if c.UTB.Enabled() {
-		if c.UTB.BundleFile == "" || c.UTB.GenesisID == "" {
-			return errors.New("UTB_BUNDLE_FILE and UTB_GENESIS_ID must be set together")
+		if c.UTB.GenesisID == "" || (c.UTB.BundleFile == "") == (c.UTB.GenesisFile == "") {
+			return errors.New("UTB_GENESIS_ID and exactly one of UTB_GENESIS_FILE or UTB_BUNDLE_FILE must be set together")
 		}
 		if _, err := c.UTB.Pin(); err != nil {
 			return err
@@ -810,17 +812,6 @@ func (c *Config) Validate() error {
 	// no verifiable proof material (every verifier requires the partition constant).
 	if c.BFT.Enabled && c.BFT.ShardConf != nil && c.BFT.ShardConf.PartitionID != api.AggregationPartitionID {
 		return fmt.Errorf("BFT shard conf is of partition %d, the aggregation partition is %d", c.BFT.ShardConf.PartitionID, api.AggregationPartitionID)
-	}
-
-	// The next configuration is the successor of the current one: the same network, partition type,
-	// partition and shard, the next epoch, a later epoch start.
-	if c.BFT.Enabled && c.BFT.NextShardConf != nil {
-		if c.BFT.ShardConf == nil {
-			return errors.New("BFT_NEXT_SHARD_CONF_FILE needs BFT_SHARD_CONF_FILE")
-		}
-		if err := c.BFT.NextShardConf.Verify(c.BFT.ShardConf); err != nil {
-			return fmt.Errorf("BFT_NEXT_SHARD_CONF_FILE is not the successor of BFT_SHARD_CONF_FILE: %w", err)
-		}
 	}
 
 	if c.Sharding.Mode == ShardingModeBFTShard {

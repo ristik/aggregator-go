@@ -43,6 +43,29 @@ func decoded(t *testing.T, r *types.TrustBaseResponse) []*types.RootTrustBaseV2 
 	return entries
 }
 
+func TestOpenGenesisEntryUsesTheVerifiedSharedHistory(t *testing.T) {
+	c := utbtest.NewChain(t, 4, 3, 0)
+	cfg := utb.LoadConfig{GenesisFile: utbtest.WriteFile(t, "genesis.cbor", c.Raw[0]), Pin: c.Pin(t), Network: utbtest.Network}
+	store := utbtest.NewMemStore()
+	h, err := utb.Open(t.Context(), cfg, store)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), tipOf(h))
+	_, err = h.Append(t.Context(), c.Raw[1])
+	require.NoError(t, err)
+	restarted, err := utb.Open(t.Context(), cfg, store)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), tipOf(restarted))
+	for name, bad := range map[string]utb.LoadConfig{
+		"wrong pin":     {GenesisFile: cfg.GenesisFile, Network: cfg.Network},
+		"wrong network": {GenesisFile: cfg.GenesisFile, Pin: cfg.Pin, Network: cfg.Network + 1},
+		"successor":     {GenesisFile: utbtest.WriteFile(t, "next.cbor", c.Raw[1]), Pin: cfg.Pin, Network: cfg.Network},
+		"both files":    {Path: cfg.GenesisFile, GenesisFile: cfg.GenesisFile, Pin: cfg.Pin, Network: cfg.Network},
+	} {
+		_, err := utb.Open(t.Context(), bad, utbtest.NewMemStore())
+		require.ErrorIs(t, err, utb.ErrLoad, name)
+	}
+}
+
 func TestOpenRefusesEverythingThatIsNotTheConfiguredCompleteHistory(t *testing.T) {
 	c := utbtest.NewChain(t, 4, 6, 0)
 	good := c.Bundle(t, 6)

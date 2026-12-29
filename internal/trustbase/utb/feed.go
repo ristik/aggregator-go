@@ -12,7 +12,7 @@ import (
 	"github.com/unicitynetwork/bft-core/utbstore"
 )
 
-// The live source of the history (briefs/pos-utb-live-source-plan.md): entries arrive attached to certification responses (Ingest) and, for a gap, from the
+// Entries arrive attached to certification responses (Ingest) and, for a gap, from the
 // roots' GetTrustBase protocol (CatchUp). Both go through the one append path, Append: every entry is verified strictly from the held tip, persisted
 // before it is served, and a held epoch is never replaced.
 //

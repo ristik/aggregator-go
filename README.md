@@ -282,7 +282,7 @@ make run
 | `BFT_ENABLED`                       | Enables or disables the BFT client integration. With `false`, a standalone or parent node certifies its rounds with the BFT stub (tests only) and needs `BFT_ALLOW_STUB=true`. | `true`                           |
 | `BFT_ALLOW_STUB`                    | Allows a standalone or parent node to run the BFT stub (`BFT_ENABLED=false`). Its certificates are synthetic and unsigned. A child never runs the stub and does not need it. | `false`                          |
 | `BFT_ADDRESS`                       | The libp2p multiaddress for the BFT client to listen on.                            | `/ip4/0.0.0.0/tcp/9000`          |
-| `BFT_RPC_ADDRESS`                   | The BFT node's RPC API address.                                                     | `http://127.0.0.1:8002`          |
+| `BFT_RPC_ADDRESS`                   | Root RPC address for shard changes and V1 trust-base lookups.                        | `""`          |
 | `BFT_ANNOUNCE_ADDRESSES`            | Comma-separated list of public callback multi-addresses to announce to other peers. | `""`                             |
 | `BFT_BOOTSTRAP_ADDRESSES`           | Comma-separated list of bootstrap peer addresses.                                   | `""`                             |
 | `BFT_BOOTSTRAP_CONNECT_RETRY`       | Number of retries for connecting to bootstrap peers.                                | `3`                              |
@@ -291,21 +291,16 @@ make run
 | `BFT_INACTIVITY_TIMEOUT`            | Duration of inactivity before the BFT client sends a new handshake.                 | `5s`                             |
 | `SIGNING_KEY_FILE`                  | Path to the aggregator's signing key file (`keys.json`); also supplies the BFT key conf. | `""`                             |
 | `BFT_SHARD_CONF_FILE`               | Path to the aggregator shard configuration file.                                    | `bft-config/shard-conf-7_0.json` |
-| `BFT_NEXT_SHARD_CONF_FILE`          | Optional path to the next shard configuration file, the successor of `BFT_SHARD_CONF_FILE`. Certificates of either configuration are accepted; see [Changing the shard configuration](#changing-the-shard-configuration). | `""`                             |
+| `BFT_SHARD_CONF_CHECKPOINT_FILE`    | Writable path for the latest accepted configuration and certificate.                | `bft-config/shard-conf-checkpoint.json` |
 | `BFT_TRUST_BASE_FILES`              | Comma-separated list of paths to trust base files.                                  | `bft-config/trust-base.json`     |
 
 #### Changing the shard configuration
 
-Every unicity certificate commits to the hash of the shard configuration it was issued under. The aggregator accepts only certificates of its configured shard configuration (`BFT_SHARD_CONF_FILE`) and refuses those of any other. When the root chain switches the shard to a new configuration (the next epoch, from its `epochStart`), the certificates commit to the new hash from then on. A node that does not know the new configuration stops at the switch: it refuses every new certificate until it is restarted with the new file.
+The certificate commits to the shard configuration hash. With no `BFT_RPC_ADDRESS`, the aggregator pins the configuration in `BFT_SHARD_CONF_FILE`. For live changes, point the address at the root's loopback RPC endpoint. The aggregator needs access to its network namespace.
 
-To change the configuration without stopping:
+A certificate with a new hash triggers a lookup through `POST /api/v1/q3/shard-conf`. The client checks the seal, the returned hash and the succession of configurations for the same network, partition type, partition and shard. Each epoch must start later than its predecessor. The worker retries deferred responses after resolution. Keep the checkpoint on persistent storage for restarts.
 
-1. Before the new configuration's `epochStart`, restart the aggregator nodes one at a time with the new file as `BFT_NEXT_SHARD_CONF_FILE`, keeping the current file as `BFT_SHARD_CONF_FILE`. A node then accepts the certificates of both and follows the switch when it happens.
-2. After the switch, wait until the nodes have handled a certificate of the new configuration. Each node logs "First certificate of the next shard configuration authenticated" on the first one, at level `info`: with `LOG_LEVEL` `warn` or `error` the line is not shown. From then on, at the next restart of each node, make the new file `BFT_SHARD_CONF_FILE` and unset `BFT_NEXT_SHARD_CONF_FILE`. Reaching `epochStart` is not enough: right after it the root can still answer a handshake with its last certificate, which carries the old hash, and a node restarted with only the new file refuses it and waits in initialization until the next certificate arrives.
-
-The next file must be the successor of the current one: the same network, partition type, partition and shard, the next epoch and a later `epochStart`. Otherwise the aggregator refuses to start, as it does when the file holds no configuration (JSON `null`). At most two configurations are accepted at a time; a certificate of a third one is refused.
-
-If `BFT_CONSOLIDATION_TOPOLOGY_FILE` is set, update it in step 2 as well. It pins one configuration hash per shard. Until it names the new hash, certification continues, but partition views under the new hash are ignored with a warning, and batch proofs across shards can fail with `partition_view_unavailable`.
+Remove `BFT_NEXT_SHARD_CONF_FILE` from existing deployments. Startup rejects the retired setting. In `BFT_CONSOLIDATION_TOPOLOGY_FILE`, set `"follow": true` for each shard whose proof views should follow verified changes. Other pins stay fixed.
 
 ## API Endpoints
 
@@ -636,7 +631,7 @@ Returns the health status and role of the service.
 ```
 
 #### `PUT /api/v1/trustbases`
-Adds trust base to the trust base store. The request body must be a valid trust base in json format.
+Available in V1 mode only. Supply a trust base in JSON format.
 
 Example curl request
 ```bash
@@ -657,7 +652,7 @@ curl -X PUT -H 'Content-Type: application/json' -d @./bft-config/trust-base.json
 
 #### `GET /api/v1/trustbases`
 
-Optionally serve the signed V2 trust-base history so clients can verify proofs across root epochs. Configure a complete bundle and an independently authenticated genesis pin; see the [API reference](api/docs/README.md#trust-base-history) for configuration, paging and startup checks.
+Optionally serve the signed V2 trust-base history so clients can verify proofs across root epochs. Configure a genesis entry or complete bundle and an independently authenticated genesis pin; see the [API reference](api/docs/README.md#trust-base-history) for configuration, paging and startup checks.
 
 #### `GET /docs`
 Returns **executable** interactive HTML API documentation page with live testing capabilities (if `ENABLE_DOCS=true`).
@@ -1141,6 +1136,10 @@ The service implements complete secp256k1 signature validation:
 ## Limitations
 
 - **Submission Receipts**: `certification_request` returns only `{"status": ...}` — there is no submission receipt object, signed or unsigned.
+
+## Branches
+
+The fork maintains `main`. We regularly merge upstream's `main` into it and offer changes upstream in small pull requests.
 
 ## Contributing
 

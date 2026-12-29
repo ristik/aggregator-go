@@ -310,6 +310,39 @@ func (c *chain) extend(from, to int64) {
 	}
 }
 
+func TestMongoChain_LateWriterAndUnchangedRoot(t *testing.T) {
+	c := newChain(t, setupTestClient(t), "late_writer")
+	ix := c.indexer(10)
+	c.block(1, nil, genesisHash, 0)
+	c.propose(2, proposalOf(2), 1)
+	late, err := c.blocks.GetByNumberAnyFinalization(c.ctx, bi(2))
+	require.NoError(t, err)
+	require.NotNil(t, late)
+	stateID := api.RequireNewImprintV2(stateIDHex(1))
+	record, err := c.records.GetByStateID(c.ctx, stateID)
+	require.NoError(t, err)
+	require.Nil(t, record)
+	c.run(ix)
+	c.requireCountedThrough(1, genesisHash)
+
+	// A slower writer saw the proposal before the winner finalized it.
+	// Its finalizing write must leave both the link and the record visible.
+	c.finalize(2, genesisHash, certHash(2))
+	late.UnicityCertificate = ucBytes(t, genesisHash, certHash(99))
+	require.NoError(t, c.blocks.SetFinalizingWithCertificate(c.ctx, late))
+	record, err = c.records.GetByStateID(c.ctx, stateID)
+	require.NoError(t, err)
+	require.NotNil(t, record)
+	require.Equal(t, "2", record.BlockNumber.String())
+
+	// An empty certified successor advances the height with the same root.
+	c.block(3, certHash(2), certHash(2), 0)
+	c.run(ix)
+	c.requireCountedThrough(3, certHash(2))
+	require.Equal(t, uint64(1), c.counter().Count)
+	require.Nil(t, ix.Status().StalledBefore)
+}
+
 func TestMongoChain_CountEqualsBlockRecords(t *testing.T) {
 	client := setupTestClient(t)
 	c := newChain(t, client, "chain")

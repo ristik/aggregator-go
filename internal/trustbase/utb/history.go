@@ -1,9 +1,9 @@
 // Package utb serves the Unicity Trust Base history (signed record version 2).
 //
-// The history starts from a bundle file an operator ships with the deployment: the trust anchor, verified completely from an operator-supplied genesis
+// The history starts from a genesis entry or a bundle supplied by the operator: the trust anchor, verified completely from an operator-supplied genesis
 // pin. It then grows: Append adds the next entry, verified from the held tip, never replacing anything, and every entry is persisted (the bundle's own
-// included) before it is served, so a restart never falls back to a shorter history. Append is the one seam a later source (the BFT root connection,
-// once bft-core serves V2) feeds; nothing feeds it yet. Refresh only copies entries another process sharing the database has already persisted.
+// included) before it is served, so a restart never falls back to a shorter history. The BFT client supplies entries from signed attachments and catch-up.
+// Refresh only copies entries another process sharing the database has already persisted.
 //
 // Respond answers GetTrustBase queries from the held history with the same page semantics as the root peers (statuses, frozen snapshot, paging caps),
 // so a client's fetch loop works against either. A history that is shorter than another replica's is still valid: a client asks the rest elsewhere
@@ -57,7 +57,8 @@ const (
 
 // LoadConfig is what the operator configures.
 type LoadConfig struct {
-	Path string
+	Path        string // tagged bundle
+	GenesisFile string // canonical genesis entry instead of a bundle
 	// Pin is the genesis EntryID, from authenticated operator configuration; it is never computed from the file.
 	Pin [types.TrustBaseV2IDLen]byte
 	// Network is the network the aggregator serves, from independent configuration (never taken from the bundle).
@@ -118,9 +119,24 @@ func loadBundle(cfg LoadConfig) (*types.TrustBaseBundle, error) {
 	if cfg.Network == 0 {
 		return nil, fmt.Errorf("%w: no expected network configured", ErrLoad)
 	}
-	data, err := readBounded(cfg.Path, cfg.MaxFileBytes)
+	if (cfg.Path == "") == (cfg.GenesisFile == "") {
+		return nil, fmt.Errorf("%w: expected exactly one bundle or genesis entry", ErrLoad)
+	}
+	path := cfg.Path
+	limit := cfg.MaxFileBytes
+	if cfg.GenesisFile != "" {
+		path = cfg.GenesisFile
+		limit = min(limit, types.MaxTrustBaseEntryBytes)
+	}
+	data, err := readBounded(path, limit)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrLoad, err)
+	}
+	if cfg.GenesisFile != "" {
+		data, err = types.EncodeTrustBaseBundle([][]byte{data})
+		if err != nil {
+			return nil, fmt.Errorf("%w: genesis entry: %v", ErrLoad, err)
+		}
 	}
 	b, err := types.DecodeTrustBaseBundle(data, types.TrustBaseLimits{MaxBytes: cfg.MaxFileBytes, MaxEntries: cfg.MaxEntries})
 	if err != nil {

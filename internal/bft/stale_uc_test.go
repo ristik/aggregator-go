@@ -2,6 +2,7 @@ package bft
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/shardnode"
 	"github.com/unicitynetwork/bft-go-base/types"
 
 	"github.com/unicitynetwork/aggregator-go/internal/config"
@@ -19,35 +21,40 @@ import (
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
-// A root that lags behind answers with a certificate older than the held one. It is refused as
-// before, but it is routine: nothing is logged at ERROR, the held UC, the proposed block and the
-// round manager are untouched, and it is counted. Real sequence faults stay errors.
+// A lagging root answers a handshake with a certificate older than the held one (the milestone lane: partition round 216 at root round 840 after 843). It is refused
+// as before, but it is routine: nothing is logged at ERROR, the held UC and the pending request are untouched and it is counted. Real sequence faults stay ERROR.
 func TestBFTClientStaleUCIsIgnoredNotAFault(t *testing.T) {
 	root := bytes.Repeat([]byte{0x10}, api.SiblingSize)
 	t0 := time.Unix(1_700_000_000, 0)
 
 	type fixture struct {
-		c        *BFTClientImpl
-		out      *bytes.Buffer
-		rm       *stubRoundManager
-		held     *types.UnicityCertificate
-		proposed *models.Block
+		c         *BFTClientImpl
+		out       *bytes.Buffer
+		delivered int
+		held      *types.UnicityCertificate
+		pending   *pendingRequest
 	}
 	setup := func() *fixture {
-		f := &fixture{out: &bytes.Buffer{}, rm: &stubRoundManager{committedRoot: root}}
+		f := &fixture{out: &bytes.Buffer{}}
 		f.c = &BFTClientImpl{
 			logger:       &logger.Logger{Logger: slog.New(slog.NewJSONHandler(f.out, &slog.HandlerOptions{Level: slog.LevelDebug}))},
-			roundManager: f.rm,
+			roundManager: &stubRoundManager{committedRoot: root},
 			conf:         &config.BFTConfig{},
 		}
 		f.c.status.Store(normal)
+		f.c.now = func() time.Time { return t0 }
+		f.c.deliver = func(context.Context, *certification.BlockCertificationRequest, *types.UnicityCertificate) error {
+			f.delivered++
+			return nil
+		}
 		f.held = testUnicityCertificate(11, 21, root, nil)
 		f.c.luc.Store(f.held)
 		f.c.lastRootRound.Store(21)
 		f.c.nextExpectedRound.Store(12)
 		f.c.lastCertResponseTime.Store(t0.UnixMilli())
-		f.proposed = models.NewBlock(api.NewBigIntFromUint64(12), "unicity", 0, "1.0", "mainnet", api.NewHexBytes(bytes.Repeat([]byte{0x20}, api.SiblingSize)), api.NewHexBytes(root), nil, testSealTimestamp)
-		f.c.proposedBlock = f.proposed
+		f.c.proposedBlock = models.NewBlock(api.NewBigIntFromUint64(12), "unicity", 0, "1.0", "mainnet", api.NewHexBytes(bytes.Repeat([]byte{0x20}, api.SiblingSize)), api.NewHexBytes(root), nil, testSealTimestamp)
+		f.pending = &pendingRequest{round: 12, req: &certification.BlockCertificationRequest{PartitionID: f.c.PartitionID(), InputRecord: &types.InputRecord{Version: 1, RoundNumber: 12}, Signature: []byte("signed-once")}, sentAt: t0.Add(-time.Hour)}
+		f.c.pending = f.pending
 		return f
 	}
 	answer := func(f *fixture, uc *types.UnicityCertificate) error {
@@ -61,11 +68,8 @@ func TestBFTClientStaleUCIsIgnoredNotAFault(t *testing.T) {
 		require.Same(t, f.held, f.c.luc.Load(), "the held UC")
 		require.EqualValues(t, 21, f.c.lastRootRound.Load())
 		require.EqualValues(t, 12, f.c.nextExpectedRound.Load())
-		require.Same(t, f.proposed, f.c.proposedBlock, "the proposed block")
-		require.Zero(t, f.rm.finalizeBlockCallCnt, "no block finalized")
-		require.Empty(t, f.rm.startedRounds, "no round started")
-		require.Zero(t, f.rm.durableRecoveryCallCnt, "no recovery attempted")
-		require.Zero(t, f.rm.durableAbandonCallCnt, "no proposal abandoned")
+		require.Same(t, f.pending, f.c.pending, "the pending request")
+		require.Zero(t, f.delivered, "and it was not re-sent")
 		require.EqualValues(t, t0.UnixMilli(), f.c.lastCertResponseTime.Load(), "a stale answer is not liveness")
 	}
 	count := func() float64 {
@@ -110,10 +114,11 @@ func TestBFTClientStaleUCIsIgnoredNotAFault(t *testing.T) {
 	})
 }
 
-// isStaleUC stands in for the stale class of bft-core's shardnode.ClassifyUC: only a certificate
-// already moved past is stale, never a duplicate, a repeat, a successor, an impossible ordering or
-// a conflicting input record.
-func TestIsStaleUC(t *testing.T) {
+func TestStaleClassification(t *testing.T) {
+	stale := func(prev, next *types.UnicityCertificate) bool {
+		class, err := shardnode.ClassifyUC(prev, next)
+		return err == nil && class == shardnode.UCStale
+	}
 	h1 := bytes.Repeat([]byte{0x01}, api.SiblingSize)
 	h2 := bytes.Repeat([]byte{0x02}, api.SiblingSize)
 	held := testUnicityCertificate(5, 40, h1, nil)
@@ -136,9 +141,9 @@ func TestIsStaleUC(t *testing.T) {
 		{"no input record", &types.UnicityCertificate{UnicitySeal: &types.UnicitySeal{RootChainRoundNumber: 1}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.stale, isStaleUC(held, tc.uc))
+			require.Equal(t, tc.stale, stale(held, tc.uc))
 		})
 	}
-	require.False(t, isStaleUC(nil, held), "nothing held yet")
-	require.False(t, isStaleUC(&types.UnicityCertificate{UnicitySeal: &types.UnicitySeal{RootChainRoundNumber: 50}}, held), "held certificate without an input record")
+	require.False(t, stale(nil, held), "nothing held yet")
+	require.False(t, stale(&types.UnicityCertificate{UnicitySeal: &types.UnicitySeal{RootChainRoundNumber: 50}}, held), "held certificate without an input record")
 }

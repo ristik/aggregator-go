@@ -33,7 +33,7 @@ type Server struct {
 	service    Service
 
 	longPoll *longpoll.Coordinator
-	// utb, when set, serves the signed trust-base history on GET /api/v1/trustbases (see SetTrustBaseHistory)
+	// utb, when set, serves the signed trust-base history on GET /api/v1/trustbases (see WithTrustBaseHistory)
 	utb   *utb.Guard
 	conns *connTracker
 
@@ -69,7 +69,7 @@ type TrustBaseService interface {
 }
 
 // NewServer creates a new gateway server
-func NewServer(cfg *config.Config, logger *logger.Logger, service Service) *Server {
+func NewServer(cfg *config.Config, logger *logger.Logger, service Service, opts ...Option) *Server {
 	// Configure Gin
 	if cfg.Logging.Level == "debug" {
 		gin.SetMode(gin.DebugMode)
@@ -98,6 +98,10 @@ func NewServer(cfg *config.Config, logger *logger.Logger, service Service) *Serv
 		conns:     newConnTracker(),
 	}
 	server.baseCtx, server.baseCancel = context.WithCancel(context.Background())
+
+	for _, opt := range opts {
+		opt(server)
+	}
 
 	// Setup routes
 	server.setupRoutes()
@@ -141,7 +145,7 @@ func NewServer(cfg *config.Config, logger *logger.Logger, service Service) *Serv
 
 // setupRoutes sets up HTTP routes
 func (s *Server) setupRoutes() {
-	// CORS on the JSON-RPC route only (health, metrics, trust bases and docs are not browser APIs).
+	// CORS on JSON-RPC and the signed history route.
 	// gin applies a middleware only to the routes registered after it, so it is attached to the route itself.
 	var rpcCORS []gin.HandlerFunc
 	if s.config.Server.EnableCORS {
@@ -161,8 +165,15 @@ func (s *Server) setupRoutes() {
 	s.router.GET("/health", s.handleHealth)
 	s.router.GET("/health/leader", s.handleLeaderHealth)
 	s.router.GET("/metrics", gin.WrapH(promhttp.Handler()))
-	s.router.PUT("/api/v1/trustbases", s.handlePutTrustBase)
-	s.router.GET("/api/v1/trustbases", s.handleGetTrustBases(getTrustBaseHandler(s.logger, s.service)))
+	if s.utb == nil {
+		s.router.PUT("/api/v1/trustbases", s.handlePutTrustBase)
+		s.router.GET("/api/v1/trustbases", getTrustBaseHandler(s.logger, s.service))
+	} else if s.config.Server.EnableCORS {
+		s.router.OPTIONS("/api/v1/trustbases", s.trustBaseCORS)
+		s.router.GET("/api/v1/trustbases", s.trustBaseCORS, s.serveTrustBaseHistory)
+	} else {
+		s.router.GET("/api/v1/trustbases", s.serveTrustBaseHistory)
+	}
 
 	// JSON-RPC endpoint
 	if s.config.Server.EnableCORS {

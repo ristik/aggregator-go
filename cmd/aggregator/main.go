@@ -201,6 +201,10 @@ func main() {
 			log.WithComponent("main").Error("Trust-base history refused", "error", err.Error())
 			gracefulExit(asyncLogger, 1)
 		}
+		// Logged before the BFT client starts, so it names the history as it was stored.
+		epoch, id := guard.History().Tip()
+		log.WithComponent("main").Info("Serving the trust-base history", "network", guard.History().Network(), "genesisEpoch", guard.History().GenesisEpoch(),
+			"tipEpoch", epoch, "tipEntryId", fmt.Sprintf("0x%x", id))
 	}
 
 	// Create trust base manager if BFT is enabled, otherwise use trust base store as the provider. With the signed history the BFT client authenticates
@@ -335,17 +339,13 @@ func main() {
 	}
 
 	// Initialize gateway server
-	server := gateway.NewServer(cfg, log, aggregatorService)
+	server := gateway.NewServer(cfg, log, aggregatorService, gateway.WithTrustBaseHistory(guard))
 	server.SetLongPoll(longPoll)
 
 	// The signed trust-base history (record version 2), when configured. An invalid configuration, or one that disagrees with the trust base the
 	// aggregator itself holds, stops the start; it never falls back to the version 1 trust bases.
 	if guard != nil {
-		server.SetTrustBaseHistory(guard)
 		go refreshTrustBaseHistory(ctx, log, guard.History())
-		epoch, id := guard.History().Tip()
-		log.WithComponent("main").Info("Serving the trust-base history", "network", guard.History().Network(), "genesisEpoch", guard.History().GenesisEpoch(),
-			"tipEpoch", epoch, "tipEntryId", fmt.Sprintf("0x%x", id))
 	}
 
 	// get_inclusion_proofs.v1: served from the retained-view catalog, or explicitly
@@ -656,7 +656,9 @@ func loadTrustBaseHistory(ctx context.Context, cfg *config.Config, v1 interfaces
 	if !ok {
 		return nil, errors.New("the configured storage cannot persist the trust-base history; refusing to serve it from memory")
 	}
-	history, err := utb.Open(ctx, utb.LoadConfig{Path: cfg.UTB.BundleFile, Pin: pin, Network: network}, provider.TrustBaseHistoryStore())
+	history, err := utb.Open(ctx, utb.LoadConfig{
+		Path: cfg.UTB.BundleFile, GenesisFile: cfg.UTB.GenesisFile, Pin: pin, Network: network,
+	}, provider.TrustBaseHistoryStore())
 	if err != nil {
 		return nil, err
 	}
