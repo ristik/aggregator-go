@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unicitynetwork/aggregator-go/internal/bft"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
+	"github.com/unicitynetwork/aggregator-go/internal/smt"
+	smtbackend "github.com/unicitynetwork/aggregator-go/internal/smt/backend"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
@@ -60,7 +62,13 @@ func TestConsistencyProofRoundAndReplay(t *testing.T) {
 				require.EqualValues(t, 2, binary.BigEndian.Uint32(proof.Bytes))
 				require.Contains(t, string(proof.Bytes), string(testCommitment(t).CertificationData.TransactionHash))
 			}
-			valid, replay, err := rm.ValidateDurableProposal(t.Context(), block, block.ProposalBaseRoot, c.ProofMode())
+			// A fresh manager has only the committed base and the durable records.
+			takeover := &RoundManager{storage: rm.storage, bftClient: c,
+				smtBackend: smtbackend.NewMemoryBackend(smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits)))}
+			stored, found, err := takeover.LoadDurableProposal(t.Context(), block.Index, false)
+			require.NoError(t, err)
+			require.True(t, found)
+			valid, replay, err := takeover.ValidateDurableProposal(t.Context(), stored, block.ProposalBaseRoot, c.ProofMode())
 			require.NoError(t, err)
 			require.True(t, valid)
 			require.Equal(t, proof, replay)
@@ -89,7 +97,7 @@ func TestConsistencyProofPrecollectorPrefix(t *testing.T) {
 	require.Equal(t, []*models.CertificationRequest{first}, result.commitments)
 	require.Len(t, result.proof.Bytes, 71)
 	require.Equal(t, byte(1), result.proof.Bytes[70])
-	require.Zero(t, second.ReferenceTime-1755000000)
+	require.EqualValues(t, 1755000000, second.ReferenceTime)
 	c.limit = 1024
 	next, err := cp.advance(1755000001, c.ProofMode())
 	require.NoError(t, err)
@@ -117,4 +125,22 @@ func TestConsistencyProofOrdinaryPrefix(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	require.Equal(t, first.StateID, records[0].StateID)
+}
+
+func TestConsistencyProofRepeatRebuildsUnderNewSeal(t *testing.T) {
+	rm, client, fatal := newSameRoundTestManager(t, "test_consistency_repeat")
+	c := &proofTestClient{ucLockClient: client, limit: 1024, proofs: make(chan bft.ConsistencyProof, 1)}
+	rm.bftClient = c
+	number := api.NewBigIntFromUint64(1)
+	rm.commitmentStream <- testCommitment(t)
+	require.NoError(t, rm.StartNewRound(t.Context(), number, 1755000000))
+	first := requireProposalAtBoundary(t, client.sent, fatal)
+	proof := <-c.proofs
+	require.NoError(t, rm.AbandonDurableProposal(t.Context(), first))
+	rm.commitmentStream <- testCommitment(t)
+	require.NoError(t, rm.StartNewRound(t.Context(), number, 1755000001))
+	second := requireProposalAtBoundary(t, client.sent, fatal)
+	require.NotEqual(t, first.RootHash, second.RootHash)
+	require.Equal(t, proof.Bytes, (<-c.proofs).Bytes)
+	require.EqualValues(t, 1755000001, second.ReferenceTime)
 }

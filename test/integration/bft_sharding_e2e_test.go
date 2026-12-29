@@ -589,26 +589,35 @@ func checkMissingProof(t *testing.T, root *bftRootInfo, shard bfttypes.ShardID, 
 	require.NoError(t, self.BootstrapConnect(ctx, log.Logger))
 	id, err := peer.Decode(root.trustBase.GetRootNodes()[0].NodeID)
 	require.NoError(t, err)
-	require.NoError(t, net.Send(ctx, handshake.Handshake{PartitionID: bftPartitionID, ShardID: shard, NodeID: keys.nodeID}, id))
+	hello := handshake.Handshake{PartitionID: bftPartitionID, ShardID: shard, NodeID: keys.nodeID}
+	require.NoError(t, net.Send(ctx, hello, id))
+	// The root installs the uploaded shard at its next consensus round.
+	retry := time.NewTicker(2 * time.Second)
+	defer retry.Stop()
 	receive := func() *certification.CertificationResponse {
-		select {
-		case msg := <-net.ReceivedChannel():
-			switch cr := msg.(type) {
-			case *certification.CertificationResponse:
-				return cr
-			case *certification.CertificationResponseV2:
-				return cr.Legacy()
-			case *certification.CertificationResponseV3:
-				return cr.Legacy()
+		for {
+			select {
+			case <-retry.C:
+				require.NoError(t, net.Send(ctx, hello, id))
+			case msg := <-net.ReceivedChannel():
+				switch cr := msg.(type) {
+				case *certification.CertificationResponse:
+					return cr
+				case *certification.CertificationResponseV2:
+					return cr.Legacy()
+				case *certification.CertificationResponseV3:
+					return cr.Legacy()
+				}
+				t.Fatalf("unexpected response %T", msg)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
 			}
-			t.Fatalf("unexpected response %T", msg)
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
 		}
-		return nil
 	}
 	cr := receive()
+	retry.Stop()
 	require.True(t, cr.IsAccepted())
+	t.Logf("Submitting a request without a proof at shard round %d", cr.Technical.Round)
 	ir := &bfttypes.InputRecord{
 		Version: 1, RoundNumber: cr.Technical.Round, Epoch: cr.Technical.Epoch,
 		PreviousHash: cr.UC.InputRecord.Hash, Hash: make([]byte, api.SiblingSize),
@@ -625,4 +634,5 @@ func checkMissingProof(t *testing.T, root *bftRootInfo, shard bfttypes.ShardID, 
 	refused := receive()
 	require.Equal(t, certification.CertStatusProofInvalid, refused.Status, refused.Message)
 	require.Equal(t, cr.UC.GetRoundNumber(), refused.UC.GetRoundNumber())
+	t.Log("Root refused the missing consistency proof")
 }
