@@ -399,6 +399,16 @@ type DiskSnapshot struct {
 	target   *DiskBackend
 }
 
+func (s *DiskSnapshot) ConsistencyProof(ctx context.Context, accepted []ConsistencyLeaf, referenceTime uint64, maxBytes int) ([]byte, error) {
+	if maxBytes < 4 {
+		return nil, ErrConsistencyProofTooLarge
+	}
+	if len(accepted) == 0 {
+		return make([]byte, 4), nil
+	}
+	return nil, errors.New("consistency proof generator pending")
+}
+
 func (s *DiskSnapshot) BaseRoot() []byte { return hashBytes(s.snapshot.BaseRoot()) }
 
 func (s *DiskSnapshot) AddLeavesClassified(_ context.Context, inputs []LeafInput) (BatchApplyResult, error) {

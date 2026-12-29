@@ -84,7 +84,18 @@ type DiskBacked interface {
 	IsDiskBackedSMT() bool
 }
 
+// ConsistencyLeaf pairs an accepted state ID with its raw transaction digest.
+type ConsistencyLeaf struct {
+	StateID         api.StateID
+	TransactionHash api.TransactionHash
+}
+
+var ErrConsistencyProofTooLarge = errors.New("consistency proof exceeds byte limit")
+
 type Snapshot interface {
+	// ConsistencyProof encodes all accepted leaves since BaseRoot, in any input order.
+	// maxBytes includes the four-byte count, which alone encodes an empty batch.
+	ConsistencyProof(ctx context.Context, accepted []ConsistencyLeaf, referenceTime uint64, maxBytes int) ([]byte, error)
 	// BaseRoot is the immutable root from which this snapshot was created.
 	BaseRoot() []byte
 	AddLeavesClassified(ctx context.Context, leaves []LeafInput) (BatchApplyResult, error)
@@ -266,6 +277,16 @@ type MemorySnapshot struct {
 	target   *MemoryBackend
 	baseRoot []byte
 	closed   bool
+}
+
+func (s *MemorySnapshot) ConsistencyProof(ctx context.Context, accepted []ConsistencyLeaf, referenceTime uint64, maxBytes int) ([]byte, error) {
+	if maxBytes < 4 {
+		return nil, ErrConsistencyProofTooLarge
+	}
+	if len(accepted) == 0 {
+		return make([]byte, 4), nil
+	}
+	return nil, errors.New("consistency proof generator pending")
 }
 
 func (s *MemorySnapshot) BaseRoot() []byte { return cloneBytes(s.baseRoot) }
