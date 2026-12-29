@@ -81,17 +81,17 @@ Use the BFT core tools to generate the required configuration files:
 
 The aggregator automatically picks up configuration files from the default locations. You can override these paths and configure bootstrap nodes using environment variables:
 
-- `BFT_KEY_CONF_FILE`: Override path to keys.json
+- `SIGNING_KEY_FILE`: Override path to keys.json
 - `BFT_SHARD_CONF_FILE`: Override path to shard configuration file
-- `BFT_NEXT_SHARD_CONF_FILE`: Optional path to the next shard configuration file, for a configuration change (see "Changing the shard configuration" in the README)
-- `BFT_TRUST_BASE_FILE`: Override path to trust-base.json
+- `BFT_RPC_ADDRESS` enables live shard configuration changes through the root RPC endpoint. See [Changing the shard configuration](README.md#changing-the-shard-configuration).
+- `BFT_TRUST_BASE_FILES`: Override path to trust-base.json
 - `BFT_BOOTSTRAP_ADDRESSES`: **Required** - Comma-separated list of bootstrap node addresses
 
 Example:
 ```bash
-export BFT_KEY_CONF_FILE=/custom/path/keys.json
+export SIGNING_KEY_FILE=/custom/path/keys.json
 export BFT_SHARD_CONF_FILE=/custom/path/shard-conf.json
-export BFT_TRUST_BASE_FILE=/custom/path/trust-base.json
+export BFT_TRUST_BASE_FILES=/custom/path/trust-base.json
 export BFT_BOOTSTRAP_ADDRESSES="/ip4/127.0.0.1/tcp/26662/p2p/16Uiu2HAm6eQMr2sQVbcWZsPPbpc2Su7AnnMVGHpC23PUzGTAATnp"
 ```
 

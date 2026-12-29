@@ -1,9 +1,9 @@
 // Package utb serves the Unicity Trust Base history (signed record version 2).
 //
-// The history starts from a bundle file an operator ships with the deployment: the trust anchor, verified completely from an operator-supplied genesis
+// The history starts from a genesis entry or a bundle supplied by the operator: the trust anchor, verified completely from an operator-supplied genesis
 // pin. It then grows: Append adds the next entry, verified from the held tip, never replacing anything, and every entry is persisted (the bundle's own
 // included) before it is served, so a restart never falls back to a shorter history. Append is the one seam a later source (the BFT root connection,
-// once bft-core serves V2) feeds; nothing feeds it yet. Refresh only copies entries another process sharing the database has already persisted.
+// feeds it through signed attachments and catch-up). Refresh only copies entries another process sharing the database has already persisted.
 //
 // Respond answers GetTrustBase queries from the held history with the same page semantics as the root peers (statuses, frozen snapshot, paging caps),
 // so a client's fetch loop works against either. A history that is shorter than another replica's is still valid: a client asks the rest elsewhere
