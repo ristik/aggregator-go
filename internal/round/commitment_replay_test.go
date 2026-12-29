@@ -64,7 +64,7 @@ func TestMongoCommitmentReplaysAfterAbandonedProposal(t *testing.T) {
 	// a different reference time the same request is a leaf modification.
 	fork, err := rm.currentRound.Snapshot.Fork(ctx)
 	require.NoError(t, err)
-	cp := newChildPrecollector(nil, rm.resolveDroppedCommitments, rm.logger, 10, rm.markProofsPending, nil, "", nil)
+	cp := newChildPrecollector(nil, rm.resolveDroppedCommitments, rm.logger, 10, rm.markProofsPending, "", nil)
 	copy := *delivered[1]
 	added, _, drops, err := cp.addBatch(ctx, fork, []*models.CertificationRequest{&copy}, 1001)
 	fork.Discard(ctx)

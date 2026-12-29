@@ -23,12 +23,15 @@ type preCollectionResult struct {
 	commitments   []*models.CertificationRequest
 	leaves        []smtbackend.LeafInput
 	recordsStaged bool
-	blockNumber   *api.BigInt
 	proposalID    string
 }
 
 type advanceRequest struct {
 	mode bft.ProofMode
+	// blockNumber is the round assigned by the certificate, which skips numbers
+	// after a root timeout. Records are staged under it; nil in child mode,
+	// where nothing is staged.
+	blockNumber *api.BigInt
 	// referenceTime is the round the collected commitments are being handed to.
 	// Leaves are materialised only here, because the leaf value binds it.
 	referenceTime uint64
@@ -69,7 +72,6 @@ type childPrecollector struct {
 	logger           *logger.Logger
 	maxPerRound      int
 	markProofPending func([]*models.CertificationRequest)
-	blockNumber      *api.BigInt
 	proposalID       string
 	stageProposed    func(context.Context, *api.BigInt, string, int, []*models.CertificationRequest) error
 
@@ -86,7 +88,6 @@ func newChildPrecollector(
 	log *logger.Logger,
 	maxPerRound int,
 	markProofPending func([]*models.CertificationRequest),
-	blockNumber *api.BigInt,
 	proposalID string,
 	stageProposed func(context.Context, *api.BigInt, string, int, []*models.CertificationRequest) error,
 ) *childPrecollector {
@@ -102,7 +103,6 @@ func newChildPrecollector(
 		logger:           log,
 		maxPerRound:      maxPerRound,
 		markProofPending: markProofPending,
-		blockNumber:      cloneBigInt(blockNumber),
 		proposalID:       proposalID,
 		stageProposed:    stageProposed,
 		advanceCh:        make(chan advanceRequest),
@@ -121,11 +121,11 @@ func (cp *childPrecollector) Start(ctx context.Context, snapshot smtbackend.Snap
 // AdvanceRound returns the current round's collected data and internally chains
 // a new collection from the current snapshot before returning.
 func (cp *childPrecollector) AdvanceRound(referenceTime uint64) (*preCollectionResult, error) {
-	return cp.advance(referenceTime, bft.ProofMode{})
+	return cp.advance(nil, referenceTime, bft.ProofMode{})
 }
 
-func (cp *childPrecollector) advance(referenceTime uint64, mode bft.ProofMode) (*preCollectionResult, error) {
-	req := advanceRequest{mode: mode, referenceTime: referenceTime, resultCh: make(chan advanceResponse, 1)}
+func (cp *childPrecollector) advance(blockNumber *api.BigInt, referenceTime uint64, mode bft.ProofMode) (*preCollectionResult, error) {
+	req := advanceRequest{mode: mode, blockNumber: cloneBigInt(blockNumber), referenceTime: referenceTime, resultCh: make(chan advanceResponse, 1)}
 	select {
 	case cp.advanceCh <- req:
 	case <-cp.doneCh:
@@ -255,7 +255,6 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 			commitments:   added,
 			leaves:        addedLeaves,
 			recordsStaged: len(added) > 0 && cp.stageProposed != nil && blockNumber != nil,
-			blockNumber:   cloneBigInt(blockNumber),
 			proposalID:    proposalID,
 		}
 		outcome.nextSnapshot = nextSnapshot
@@ -263,8 +262,8 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 		return outcome
 	}
 
-	prepareSynchronously := func(mode bft.ProofMode, referenceTime uint64) (precollectorPrepareOutcome, error) {
-		outcome := prepareRound(mode, cloneBigInt(cp.blockNumber), cp.proposalID, commitments, referenceTime)
+	prepareSynchronously := func(mode bft.ProofMode, blockNumber *api.BigInt, referenceTime uint64) (precollectorPrepareOutcome, error) {
+		outcome := prepareRound(mode, blockNumber, cp.proposalID, commitments, referenceTime)
 		if outcome.err != nil {
 			return outcome, outcome.err
 		}
@@ -303,7 +302,7 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 		case req := <-cp.advanceCh:
 			advanceStart := time.Now()
 			pendingAtAdvance := len(commitments)
-			outcome, err := prepareSynchronously(req.mode, req.referenceTime)
+			outcome, err := prepareSynchronously(req.mode, req.blockNumber, req.referenceTime)
 			if err != nil {
 				cp.setStopErr(err)
 				req.resultCh <- advanceResponse{err: err}
@@ -327,7 +326,6 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 				"stageMax", outcome.stats.stageMax.String(),
 				"fork", outcome.stats.fork.String())
 			snapshot = outcome.nextSnapshot
-			cp.blockNumber = incrementBigInt(cp.blockNumber)
 			cp.proposalID = uuid.NewString()
 			commitments = outcome.tail
 			req.resultCh <- advanceResponse{result: result}
@@ -346,13 +344,6 @@ func cloneBigInt(v *api.BigInt) *api.BigInt {
 		return nil
 	}
 	return api.NewBigInt(new(big.Int).Set(v.Int))
-}
-
-func incrementBigInt(v *api.BigInt) *api.BigInt {
-	if v == nil || v.Int == nil {
-		return nil
-	}
-	return api.NewBigInt(new(big.Int).Add(v.Int, big.NewInt(1)))
 }
 
 func (cp *childPrecollector) addBatch(

@@ -775,7 +775,7 @@ func (rm *RoundManager) startNewRound(
 	// Start precollector on the first child-mode round so it begins collecting
 	// commitments into a chained snapshot while the current round processes.
 	if rm.config.Sharding.Mode.IsChild() && rm.precollector == nil && !rm.precollectorDisabled {
-		rm.startPrecollectorLocked(roundCtx, snapshot, nil)
+		rm.startPrecollectorLocked(roundCtx, snapshot)
 	}
 
 	rm.roundWG.Go(func() {
@@ -1699,7 +1699,7 @@ func (rm *RoundManager) startActivePrecollectorIfNeeded(ctx context.Context, rou
 	if rm.activeCtx != nil {
 		precollectorCtx = rm.activeCtx
 	}
-	rm.startPrecollectorLocked(precollectorCtx, round.Snapshot, incrementRoundNumber(round.Number))
+	rm.startPrecollectorLocked(precollectorCtx, round.Snapshot)
 	rm.roundMutex.Unlock()
 }
 
@@ -1707,27 +1707,26 @@ func (rm *RoundManager) startActivePrecollectorIfNeeded(ctx context.Context, rou
 // the owned fork. The fork is taken under roundMutex so the base snapshot cannot
 // be discarded while the precollector forks it. Caller must hold roundMutex; on
 // fork failure the precollector is not started.
-func (rm *RoundManager) startPrecollectorLocked(ctx context.Context, base smtbackend.Snapshot, blockNumber *api.BigInt) {
+func (rm *RoundManager) startPrecollectorLocked(ctx context.Context, base smtbackend.Snapshot) {
 	forked, err := base.Fork(ctx)
 	if err != nil {
 		rm.logger.WithContext(ctx).Error("Failed to fork precollector snapshot", "error", err.Error())
 		return
 	}
-	cp := rm.newActivePrecollector(blockNumber)
+	cp := rm.newActivePrecollector()
 	cp.initial = rm.deferredCommitments
 	rm.deferredCommitments = nil
 	rm.precollector = cp
 	cp.Start(ctx, forked)
 }
 
-func (rm *RoundManager) newActivePrecollector(blockNumber *api.BigInt) *childPrecollector {
+func (rm *RoundManager) newActivePrecollector() *childPrecollector {
 	cp := newChildPrecollector(
 		rm.commitmentStream,
 		rm.resolveDroppedCommitments,
 		rm.logger,
 		rm.config.Processing.MaxCommitmentsPerRound,
 		rm.markProofsPending,
-		blockNumber,
 		"",
 		rm.stageProposedCommitments,
 	)
@@ -1742,24 +1741,8 @@ func (rm *RoundManager) collectMiniBatchSize() int {
 	return rm.config.Processing.CollectMiniBatchSize
 }
 
-func (rm *RoundManager) advancePrecollectorForHandoff(cp *childPrecollector, referenceTime uint64) (*preCollectionResult, error) {
-	return cp.advance(referenceTime, rm.proofMode())
-}
-
-func validatePrecollectorBlockNumber(preResult *preCollectionResult, roundNumber *api.BigInt) error {
-	if preResult == nil || !preResult.recordsStaged {
-		return nil
-	}
-	if preResult.blockNumber == nil || preResult.blockNumber.Int == nil {
-		return fmt.Errorf("precollector staged records without a block number")
-	}
-	if roundNumber == nil || roundNumber.Int == nil {
-		return fmt.Errorf("precollector staged records for block %s cannot start a nil round", preResult.blockNumber.String())
-	}
-	if preResult.blockNumber.Cmp(roundNumber.Int) != 0 {
-		return fmt.Errorf("precollector staged records for block %s cannot start round %s", preResult.blockNumber.String(), roundNumber.String())
-	}
-	return nil
+func (rm *RoundManager) advancePrecollectorForHandoff(cp *childPrecollector, blockNumber *api.BigInt, referenceTime uint64) (*preCollectionResult, error) {
+	return cp.advance(blockNumber, referenceTime, rm.proofMode())
 }
 
 // StartNextRoundFromPrecollector starts the next standalone/bft-shard round
@@ -1802,8 +1785,16 @@ func (rm *RoundManager) StartNextRoundFromPrecollector(ctx context.Context, roun
 	}
 
 	advanceStart := time.Now()
-	preResult, err := rm.advancePrecollectorForHandoff(cp, referenceTime)
+	preResult, err := rm.advancePrecollectorForHandoff(cp, roundNumber, referenceTime)
 	advanceDuration := time.Since(advanceStart)
+	if err == nil {
+		if err = preResult.snapshot.SetCommitTarget(ctx, rm.smtBackend); err != nil {
+			// The precollector does not extend the committed tree, and neither
+			// does anything it would collect from here on.
+			preResult.snapshot.Discard(ctx)
+			err = fmt.Errorf("failed to set precollector commit target: %w", err)
+		}
+	}
 	if err != nil {
 		rm.roundMutex.RLock()
 		precollectorDisabled = rm.precollectorDisabled
@@ -1812,7 +1803,7 @@ func (rm *RoundManager) StartNextRoundFromPrecollector(ctx context.Context, roun
 			return nil
 		}
 
-		rm.logger.WithContext(ctx).Warn("Failed to advance precollector, falling back to fixed collect round",
+		rm.logger.WithContext(ctx).Warn("Precollector handoff failed, falling back to fixed collect round",
 			"error", err.Error(),
 			"advanceDuration", advanceDuration.String())
 		// The precollector failed to hand off; discard it here so a fresh one
@@ -1822,14 +1813,6 @@ func (rm *RoundManager) StartNextRoundFromPrecollector(ctx context.Context, roun
 		return rm.StartNewRound(ctx, roundNumber, referenceTime)
 	}
 
-	if err := validatePrecollectorBlockNumber(preResult, roundNumber); err != nil {
-		preResult.snapshot.Discard(ctx)
-		return err
-	}
-	if err := preResult.snapshot.SetCommitTarget(ctx, rm.smtBackend); err != nil {
-		preResult.snapshot.Discard(ctx)
-		return fmt.Errorf("failed to set precollector commit target: %w", err)
-	}
 	if err := rm.startNewRound(ctx, roundNumber, referenceTime, preResult.snapshot, preResult.commitments, preResult.leaves, preResult.recordsStaged, preResult.proposalID, preResult.proof); err != nil {
 		if errors.Is(err, ErrDeactivated) {
 			return nil
@@ -1837,13 +1820,6 @@ func (rm *RoundManager) StartNextRoundFromPrecollector(ctx context.Context, roun
 		return err
 	}
 	return nil
-}
-
-func incrementRoundNumber(roundNumber *api.BigInt) *api.BigInt {
-	if roundNumber == nil || roundNumber.Int == nil {
-		return nil
-	}
-	return api.NewBigInt(new(big.Int).Add(roundNumber.Int, big.NewInt(1)))
 }
 
 func (rm *RoundManager) waitBeforePrecollectorHandoff(ctx context.Context, done <-chan struct{}) error {

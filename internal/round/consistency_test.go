@@ -84,7 +84,7 @@ func TestConsistencyProofPrecollectorPrefix(t *testing.T) {
 	rm, client, _ := newSameRoundTestManager(t, "test_consistency_prefix")
 	c := &proofTestClient{ucLockClient: client, limit: 71}
 	rm.bftClient = c
-	cp := rm.newActivePrecollector(api.NewBigIntFromUint64(1))
+	cp := rm.newActivePrecollector()
 	first := testCommitment(t)
 	second := testutil.CreateTestCertificationRequest(t, "second")
 	cp.initial = []*models.CertificationRequest{first, second}
@@ -92,7 +92,7 @@ func TestConsistencyProofPrecollectorPrefix(t *testing.T) {
 	require.NoError(t, err)
 	cp.Start(t.Context(), snapshot)
 	defer cp.Stop()
-	result, err := cp.advance(1755000000, c.ProofMode())
+	result, err := cp.advance(api.NewBigIntFromUint64(1), 1755000000, c.ProofMode())
 	require.NoError(t, err)
 	defer result.snapshot.Discard(t.Context())
 	require.Equal(t, []*models.CertificationRequest{first}, result.commitments)
@@ -100,7 +100,7 @@ func TestConsistencyProofPrecollectorPrefix(t *testing.T) {
 	require.Equal(t, byte(1), result.proof.Bytes[70])
 	require.EqualValues(t, 1755000000, second.ReferenceTime)
 	c.limit = 1024
-	next, err := cp.advance(1755000001, c.ProofMode())
+	next, err := cp.advance(api.NewBigIntFromUint64(2), 1755000001, c.ProofMode())
 	require.NoError(t, err)
 	defer next.snapshot.Discard(t.Context())
 	require.Equal(t, []*models.CertificationRequest{second}, next.commitments)
