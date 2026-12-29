@@ -151,16 +151,16 @@ func checkConsistencyRounds(t *testing.T, reopen func(string) *DiskBackend) {
 				for bit := range prefix {
 					key[bit/8] &= ^(byte(0x80) >> (bit % 8))
 				}
-				batch = append(batch, ConsistencyLeaf{key, tx})
+				batch = append(batch, ConsistencyLeaf{StateID: key, TransactionHash: tx})
 			}
-			batch = append(batch, batch[0], ConsistencyLeaf{batch[0].StateID, make([]byte, 32)})
+			batch = append(batch, batch[0], ConsistencyLeaf{StateID: batch[0].StateID, TransactionHash: make([]byte, 32)})
 			if len(old) > 0 {
 				batch = append(batch, old[rng.Intn(len(old))])
 			}
 			rng.Shuffle(len(batch), func(i, j int) { batch[i], batch[j] = batch[j], batch[i] })
 			forkKey := slices.Clone(batch[0].StateID)
 			forkKey[31] ^= 1
-			forkBatch := []ConsistencyLeaf{{forkKey, batch[0].TransactionHash}, batch[0]}
+			forkBatch := []ConsistencyLeaf{{StateID: forkKey, TransactionHash: batch[0].TransactionHash}, batch[0]}
 			var expected, forkProof []byte
 			for _, b := range backends {
 				s, err := b.CreateSnapshot(t.Context())
@@ -198,11 +198,14 @@ func checkConsistencyRounds(t *testing.T, reopen func(string) *DiskBackend) {
 func TestConsistencyRejectsInvalidBatch(t *testing.T) {
 	s, err := consistencyMemory().CreateSnapshot(t.Context())
 	require.NoError(t, err)
-	leaf := ConsistencyLeaf{make([]byte, 32), []byte("tx")}
+	leaf := ConsistencyLeaf{StateID: make([]byte, 32), TransactionHash: []byte("tx")}
 	applyConsistency(t, s, []ConsistencyLeaf{leaf}, 1)
 	for _, batch := range [][]ConsistencyLeaf{
-		{leaf, leaf}, {{leaf.StateID, []byte("other")}}, {{make([]byte, 31), leaf.TransactionHash}},
-		{{leaf.StateID, make([]byte, 65536)}}, {{bytes.Repeat([]byte{1}, 32), leaf.TransactionHash}},
+		{leaf, leaf},
+		{{StateID: leaf.StateID, TransactionHash: []byte("other")}},
+		{{StateID: make([]byte, 31), TransactionHash: leaf.TransactionHash}},
+		{{StateID: leaf.StateID, TransactionHash: make([]byte, 65536)}},
+		{{StateID: bytes.Repeat([]byte{1}, 32), TransactionHash: leaf.TransactionHash}},
 	} {
 		proof, err := s.ConsistencyProof(t.Context(), batch, 1, 1<<20)
 		require.Error(t, err)

@@ -54,7 +54,7 @@ func measureConsistency(b *testing.B, tree Backend, count int) {
 		rng.Read(key)
 		rng.Read(tx)
 		inputs[i] = LeafInput{Key: key, Value: api.LeafValue(tx, referenceTime)}
-		accepted[i] = ConsistencyLeaf{key, tx}
+		accepted[i] = ConsistencyLeaf{StateID: key, TransactionHash: tx}
 	}
 	b.Run("off", func(b *testing.B) {
 		b.ReportAllocs()
