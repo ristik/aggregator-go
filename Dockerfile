@@ -1,4 +1,4 @@
-ARG GO_IMAGE=golang:1.25.0-alpine3.22
+ARG GO_IMAGE=golang:1.27.4-alpine
 ARG RUNTIME_IMAGE=alpine:3.22
 
 FROM ${GO_IMAGE} AS rocksdb-builder
