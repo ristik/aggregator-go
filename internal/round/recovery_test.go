@@ -1029,15 +1029,13 @@ func (s *RecoveryTestSuite) Test17_RestoreEmptyHistoryRestoresCommittedBlockNumb
 	require.EqualValues(t, 3, tracker.GetLastSyncedBlock().Int64())
 }
 
-// Without SMT nodes and with a latest root that is not the empty root, startup keeps its earlier
-// behavior: the empty tree at no committed block.
-func (s *RecoveryTestSuite) Test17b_RestoreWithoutNodesKeepsNonEmptyHistoryUncommitted() {
+func (s *RecoveryTestSuite) Test17b_RestoreWithoutNodesRejectsNonEmptyHistory() {
 	t := s.T()
 	s.storeFinalizedBlocks(bytes.Repeat([]byte{0x17}, api.StateTreeKeyLengthBytes), 1)
 
 	rm := s.newMemoryRoundManager(state.NewSyncStateTracker())
 	restored, err := rm.restoreSmtFromStorage(s.ctx)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "root hash mismatch")
 	require.Nil(t, restored)
 
 	_, blockNumber, err := rm.CommittedRoot(s.ctx)

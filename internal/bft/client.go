@@ -10,20 +10,23 @@ import (
 	"fmt"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial"
+	"github.com/unicitynetwork/bft-core/gettrustbase"
 	"math/big"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/unicitynetwork/bft-core/gettrustbase"
 	"github.com/unicitynetwork/bft-core/network"
 	"github.com/unicitynetwork/bft-core/network/protocol/certification"
 	"github.com/unicitynetwork/bft-core/network/protocol/handshake"
+	"github.com/unicitynetwork/bft-core/shardnode"
 	cryptobft "github.com/unicitynetwork/bft-go-base/crypto"
 	"github.com/unicitynetwork/bft-go-base/types"
 
+	"github.com/unicitynetwork/aggregator-go/internal/bft/rest"
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/events"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
@@ -43,9 +46,12 @@ var (
 	ErrStaleCertificationRound = errors.New("stale certification round")
 	ErrCertifiedRootMismatch   = errors.New("certified root does not match proposed block root")
 	ErrInvalidUCSequence       = errors.New("invalid unicity certificate sequence")
-	ErrCertifiedStateMismatch  = errors.New("local committed state does not match latest certified root")
-	ErrBFTClientStopping       = errors.New("BFT client is stopping")
-	ErrBFTFinalizationFailed   = errors.New("BFT processing stopped after fatal finalization failure")
+	// ErrStaleUC marks an authentic certificate this client has already moved past (an older partition round, or the held one re-issued at an earlier root round): a
+	// lagging root answers with it. The refusal is unchanged (it also satisfies ErrInvalidUCSequence), it is routine and not logged as a fault.
+	ErrStaleUC                = errors.New("stale unicity certificate")
+	ErrCertifiedStateMismatch = errors.New("local committed state does not match latest certified root")
+	ErrBFTClientStopping      = errors.New("BFT client is stopping")
+	ErrBFTFinalizationFailed  = errors.New("BFT processing stopped after fatal finalization failure")
 )
 
 // BFTClientImpl handles communication with the BFT root chain via P2P network
@@ -63,8 +69,6 @@ type (
 		peer    *network.Peer
 		network *BftNetwork
 		signer  cryptobft.Signer
-		// Optional delivery override for tests exercising signed requests without a root.
-		deliver func(context.Context, *certification.BlockCertificationRequest, *types.UnicityCertificate) error
 
 		// Latest UC this node has seen. Can be ahead of the committed UC during recovery.
 		luc                    atomic.Pointer[types.UnicityCertificate]
@@ -90,6 +94,12 @@ type (
 		lastCertResponseTime atomic.Int64
 		// timestamp when last certification request was sent (unix nano)
 		certRequestTime atomic.Int64
+		// the signed request of the round in flight, kept to be re-submitted as it is (never re-signed or rebuilt); guarded by ucProcessingMutex
+		pending *pendingRequest
+		// deliver submits a signed request to the root nodes; nil means submitSigned (a seam for tests)
+		deliver func(ctx context.Context, req *certification.BlockCertificationRequest, luc *types.UnicityCertificate) error
+		// now is the clock of the re-submit pacing; nil means time.Now
+		now func() time.Time
 
 		trustBaseStore TrustBaseStore
 		// utb is the signed trust-base history (record version 2); when set, certificates are authenticated from it and trustBaseStore is not used
@@ -105,6 +115,10 @@ type (
 		history      IntakeTrustBases
 		members      *Membership
 		catchup      *catchUp
+		// follow resolves and holds the shard's configurations across live changes (shardconf.go); reinject carries a certificate dropped while its
+		// configuration was being resolved back to the message loop (each is registered with its lookup, shardconf.go)
+		follow   *shardConfFollower
+		reinject chan any
 		// highest root round of an authenticated, sequence-checked UC; only an advance refreshes
 		// lastCertResponseTime
 		lastAuthRootRound atomic.Uint64
@@ -123,10 +137,6 @@ type (
 		publishedMu   sync.Mutex
 		published     map[proofmaterial.Digest]bool // recent accepted UC digests -> partition view delivered to the sink
 		publishedFIFO []proofmaterial.Digest
-		// nextShardConfHash is the hash of the configured next shard configuration (nil: none).
-		// nextShardConfSeen is set by the first authenticated certificate under it, which is logged once.
-		nextShardConfHash []byte
-		nextShardConfSeen atomic.Bool
 	}
 
 	BFTClient interface {
@@ -200,23 +210,21 @@ func NewBFTClient(
 		bftClient.authn = newHistoryAuthenticator(conf.ShardConf.NetworkID, utbAuthority{bftClient.utb})
 		bftClient.admittedHead.Store(bftClient.utbTip())
 	}
-	confHashes, err := shardConfHashes(conf)
+	confHash, err := conf.ShardConf.Hash(crypto.SHA256)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("hashing the shard configuration: %w", err)
 	}
-	bftClient.authn.withShardConfHashes(confHashes...)
-	if len(confHashes) > 1 {
-		bftClient.nextShardConfHash = confHashes[1]
-		logger.Info("Accepting certificates of the current and the next shard configuration",
-			"epoch", conf.ShardConf.Epoch, "hash", hex.EncodeToString(confHashes[0]),
-			"nextEpoch", conf.NextShardConf.Epoch, "nextEpochStart", conf.NextShardConf.EpochStart,
-			"nextHash", hex.EncodeToString(confHashes[1]))
-	}
+	bftClient.authn.withShardConfHash(confHash)
 	topo, err := proofTopologyFromConfig(conf)
 	if err != nil {
 		return nil, fmt.Errorf("invalid consolidation topology: %w", err)
 	}
 	bftClient.proofTopology = topo
+	if conf.RPCAddress != "" {
+		// the shard's configuration changes live (validator-registry kinds 6 and 8): successors are fetched from the root and checked against
+		// the hash its seal committed to
+		bftClient.SetShardConfSource(rest.NewBFTRestClient(conf.RPCAddress))
+	}
 	bftClient.status.Store(idle)
 	bftClient.luc.Store(luc)
 	bftClient.lastCertResponseTime.Store(time.Now().UnixMilli())
@@ -246,12 +254,17 @@ func (c *BFTClientImpl) ensureIntake() {
 
 func (c *BFTClientImpl) initIntake() {
 	liveEpoch := c.luc.Load().GetRootEpoch()
-	if c.utb != nil {
-		c.history = utbIntake{c}
-	} else if h, ok := c.trustBaseStore.(IntakeTrustBases); ok {
-		c.history = h
-	} else {
+	switch h := c.trustBaseStore.(type) {
+	case nil:
 		c.history = localHistory{c.trustBaseStore}
+	default:
+		if c.utb != nil {
+			c.history = utbIntake{c}
+		} else if i, ok := h.(IntakeTrustBases); ok {
+			c.history = i
+		} else {
+			c.history = localHistory{c.trustBaseStore}
+		}
 	}
 	c.members = newMembership(c.history, liveEpoch)
 	c.members.headFallback = c.utb != nil
@@ -529,6 +542,8 @@ func (c *BFTClientImpl) loop(ctx context.Context, bftNetwork *BftNetwork, nodeID
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case m := <-c.reinject: // a nil channel (no shard configuration source) never selects
+			c.handleMessage(ctx, m)
 		case m, ok := <-received:
 			if !ok {
 				return errors.New("network received channel is closed")
@@ -583,7 +598,7 @@ func (c *BFTClientImpl) handleMessage(ctx context.Context, msg any) {
 		if cr, updates, ok := combinedFrom(msg); ok {
 			c.logger.WithContext(ctx).Info("received CertificationResponseV3", "trustBaseUpdates", len(updates))
 			if err := c.handleCombinedResponse(ctx, cr, updates); err != nil {
-				c.logger.WithContext(ctx).Error("error processing CertificationResponseV3 message", "error", err.Error())
+				c.logResponseError(ctx, "CertificationResponseV3", err)
 			}
 			return
 		}
@@ -597,6 +612,14 @@ func (c *BFTClientImpl) logResponseError(ctx context.Context, kind string, err e
 	if errors.Is(err, ErrStaleUC) {
 		metrics.BFTStaleUCTotal.WithLabelValues(c.shardID.String()).Inc()
 		c.logger.WithContext(ctx).Debug("ignoring a stale unicity certificate (a root that lags)", "message", kind, "reason", err.Error())
+		return
+	}
+	if errors.Is(err, ErrShardConfBusy) {
+		c.logger.WithContext(ctx).Warn("certificate refused: shard configuration lookups are at capacity; the root sends it again", "message", kind, "reason", err.Error())
+		return
+	}
+	if errors.Is(err, ErrShardConfPending) {
+		c.logger.WithContext(ctx).Info("certificate deferred until its shard configuration is resolved", "message", kind, "reason", err.Error())
 		return
 	}
 	c.logger.WithContext(ctx).Error("error processing "+kind+" message", "error", err.Error())
@@ -630,6 +653,10 @@ func (c *BFTClientImpl) handleCertificationResponse(ctx context.Context, cr *cer
 	// view of the same response is authenticated within the same operation (one resolution of
 	// the authority and history, one judgment of the shared seal)
 	op := c.authn.beginIntake(ctx)
+	op.deferred = cr
+	if cr.Technical.HashMatches(cr.UC.TRHash) == nil {
+		op.confHints = []uint64{cr.Technical.Epoch} // the authenticated technical record names the shard epoch: resolve a new configuration there
+	}
 	if err := op.verifyUC(&cr.UC, c.partitionID, c.shardID); err != nil {
 		if errors.Is(err, ErrEpochNotAdmitted) {
 			c.catchup.Signal()
@@ -638,53 +665,26 @@ func (c *BFTClientImpl) handleCertificationResponse(ctx context.Context, cr *cer
 		return fmt.Errorf("failed to verify UC: %w", err)
 	}
 
+	if !cr.IsAccepted() {
+		// the wrapped UC is the last-good certificate: it is handled as such below and never as the certification of the rejected request
+		c.logger.WithContext(ctx).Warn("certification request rejected", "status", cr.Status, "message", cr.Message, "ucRound", cr.UC.GetRoundNumber())
+	}
 	c.logger.WithContext(ctx).Info(fmt.Sprintf("handleCertificationResponse: UC round %d, next round %d, next leader %s",
 		cr.UC.GetRoundNumber(), cr.Technical.Round, cr.Technical.Leader))
 
 	// Only the response's own UC is processed; the view's other leaves are never dispatched.
-	c.stagePartitionViewOp(ctx, op, cr)
+	staged := c.stagePartitionViewOp(ctx, op, cr)
 
 	if err := c.handleUnicityCertificate(ctx, &cr.UC, &cr.Technical); err != nil {
 		return err
 	}
+	if staged {
+		// the sequence check accepted the certificate: only now does its view's configuration need become what a restart resumes with, and only
+		// if the view is newer than the one persisted (a delayed replay of an older response never replaces it)
+		c.noteViewConfigs(cr)
+	}
 	c.publishSidecarFill(ctx, &cr.UC)
 	return nil
-}
-
-// ErrStaleUC marks an authentic certificate the client has already moved past. A root node that
-// lags behind answers with one. It is refused like any other out-of-sequence certificate (the error
-// also wraps ErrInvalidUCSequence), but it is routine, so it is not logged as a fault.
-var ErrStaleUC = errors.New("stale unicity certificate")
-
-// isStaleUC reports whether uc, already authenticated, is a certificate the client has moved past:
-// an older partition round certified at an older root round, or the held partition round with the
-// same input record re-issued at an earlier root round. A root node that lags behind sends these.
-// It matches the stale class of bft-core's shardnode.ClassifyUC, which the bft-core version used
-// here does not have. Every other ordering, and a different input record for the held partition
-// round, is not stale and is left to types.CheckNonEquivocatingCertificates.
-func isStaleUC(prev, uc *types.UnicityCertificate) bool {
-	if prev == nil || uc == nil || prev.InputRecord == nil || uc.InputRecord == nil {
-		return false
-	}
-	if uc.GetRootRoundNumber() >= prev.GetRootRoundNumber() {
-		return false
-	}
-	switch round, prevRound := uc.GetRoundNumber(), prev.GetRoundNumber(); {
-	case round < prevRound:
-		return true
-	case round == prevRound:
-		ir, err := uc.InputRecord.Bytes()
-		if err != nil {
-			return false
-		}
-		prevIR, err := prev.InputRecord.Bytes()
-		if err != nil {
-			return false
-		}
-		return bytes.Equal(ir, prevIR)
-	default:
-		return false
-	}
 }
 
 func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.UnicityCertificate, tr *certification.TechnicalRecord) error {
@@ -724,12 +724,33 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			c.status.CompareAndSwap(initializing, normal)
 		}
 	}
+	// A repeat can be the first certificate after restart. Its successor may
+	// already be stored under this seal, just as for an ordinary first UC.
+	startInitialRound := func() error {
+		next := api.NewBigIntFromUint64(tr.Round)
+		resumed, err := c.resumeDurableProposalLocked(ctx, next)
+		if err != nil {
+			c.proposedBlock = nil
+			c.resumedDurableProposal = false
+			c.certRequestTime.Store(0)
+			rollbackInitialization()
+			return err
+		}
+		if !resumed {
+			if err := c.roundManager.StartNewRound(ctx, next, referenceTimeFromUC(uc)); err != nil {
+				c.logger.WithContext(ctx).Error("Failed to start first round after initialization",
+					"nextRoundNumber", next.String(), "error", err.Error())
+				rollbackInitialization()
+				return err
+			}
+		}
+		completeInitialization()
+		return nil
+	}
 
 	if prevLUC != nil {
-		// A certificate already moved past is refused before anything below runs, so no state,
-		// pending request or liveness timestamp changes. Impossible orderings and equivocation
-		// are not stale and still fail the check that follows.
-		if isStaleUC(prevLUC, uc) {
+		// as bft-core classifies it: an authentic certificate already moved past is ignored (nothing below runs, no state or liveness changes); faults stay faults
+		if class, cerr := shardnode.ClassifyUC(prevLUC, uc); cerr == nil && class == shardnode.UCStale {
 			return fmt.Errorf("%w: %w: partition round %d at root round %d, held partition round %d at root round %d", ErrStaleUC, ErrInvalidUCSequence,
 				uc.GetRoundNumber(), uc.GetRootRoundNumber(), prevLUC.GetRoundNumber(), prevLUC.GetRootRoundNumber())
 		}
@@ -741,6 +762,7 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 	if uc.IsDuplicate(prevLUC) {
 		if !wasInitializing {
 			c.logger.WithContext(ctx).Debug(fmt.Sprintf("duplicate UC (same root round %d)", uc.GetRootRoundNumber()))
+			c.resubmitPendingLocked(ctx, uc, prevLUC, tr)
 			return nil
 		}
 		c.logger.WithContext(ctx).Info("Using retained UC to complete BFT client initialization",
@@ -753,6 +775,7 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 		return fmt.Errorf("failed to check repeat UC: %w", err)
 	}
 	c.noteAuthenticated(ctx, uc)
+	c.publishConf(uc) // accepted sequence progress: the configuration this certificate commits to is the live one
 	if isRepeat {
 		c.logger.WithContext(ctx).Warn("Received repeat UC - root chain timed out waiting for certification",
 			"partitionRound", uc.GetRoundNumber(),
@@ -778,19 +801,19 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			c.publishProofMaterial(ctx, uc, proofmaterial.KindRepeat, 0, false)
 		}
 
-		// Start new round immediately with the next expected round
-		nextRoundNumber := big.NewInt(0)
-		nextRoundNumber.SetUint64(tr.Round)
 		c.nextExpectedRound.Store(tr.Round)
 		c.nextExpectedEpoch.Store(tr.Epoch)
+		if wasInitializing {
+			return startInitialRound()
+		}
 
+		nextRoundNumber := api.NewBigIntFromUint64(tr.Round)
 		c.logger.WithContext(ctx).Info("Starting new round after repeat UC",
 			"nextRoundNumber", nextRoundNumber.String())
-		if err := c.roundManager.StartNewRound(ctx, api.NewBigInt(nextRoundNumber), referenceTimeFromUC(uc)); err != nil {
+		if err := c.roundManager.StartNewRound(ctx, nextRoundNumber, referenceTimeFromUC(uc)); err != nil {
 			restoreUCState()
 			return err
 		}
-		completeInitialization()
 		return nil
 	}
 
@@ -835,30 +858,8 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			c.logger.WithContext(ctx).Info("Durable proposal finalized from initialization UC",
 				"ucRound", uc.GetRoundNumber(),
 				"nextRoundNumber", nextRoundNumber.String())
-			// Continue to the stored-successor check after recovery.
 		}
-		resumed, err := c.resumeDurableProposalLocked(ctx, api.NewBigInt(nextRoundNumber))
-		if err != nil {
-			c.proposedBlock = nil
-			c.resumedDurableProposal = false
-			c.certRequestTime.Store(0)
-			rollbackInitialization()
-			return err
-		}
-		if resumed {
-			completeInitialization()
-			return nil
-		}
-		err = c.roundManager.StartNewRound(ctx, api.NewBigInt(nextRoundNumber), referenceTimeFromUC(uc))
-		if err != nil {
-			c.logger.WithContext(ctx).Error("Failed to start first round after initialization",
-				"nextRoundNumber", nextRoundNumber.String(),
-				"error", err.Error())
-			rollbackInitialization()
-			return err
-		}
-		completeInitialization()
-		return nil
+		return startInitialRound()
 	}
 
 	// Check if we have a proposed block that matches the UC round
@@ -1073,26 +1074,6 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 	return err
 }
 
-// shardConfHashes are the hashes of the configured shard configuration and of the optional next one
-// (BFT_NEXT_SHARD_CONF_FILE). The certificates of this shard must commit to one of them. The next one
-// covers a configuration change: its certificates are accepted from the switch on, with no restart at
-// that moment.
-func shardConfHashes(conf *config.BFTConfig) ([][]byte, error) {
-	current, err := conf.ShardConf.Hash(crypto.SHA256)
-	if err != nil {
-		return nil, fmt.Errorf("hashing the shard configuration: %w", err)
-	}
-	hashes := [][]byte{current}
-	if conf.NextShardConf != nil {
-		next, err := conf.NextShardConf.Hash(crypto.SHA256)
-		if err != nil {
-			return nil, fmt.Errorf("hashing the next shard configuration: %w", err)
-		}
-		hashes = append(hashes, next)
-	}
-	return hashes, nil
-}
-
 // proofTopologyFromConfig derives the OPTIONAL independently pinned topology used to
 // validate partition views more strictly (BFT_CONSOLIDATION_TOPOLOGY_FILE). Without it
 // views are authenticated by the seal alone: the scheme and every configuration hash are
@@ -1103,7 +1084,11 @@ func proofTopologyFromConfig(conf *config.BFTConfig) (proofmaterial.TopologyProv
 	}
 	scheme := make(types.ShardingScheme, 0, len(conf.ConsolidationShards))
 	hashes := make(map[string][]byte, len(conf.ConsolidationShards))
+	following := map[string]bool{}
 	for _, sh := range conf.ConsolidationShards {
+		if sh.Follow {
+			following[sh.ShardID.Key()] = true
+		}
 		h, err := hex.DecodeString(strings.TrimPrefix(sh.ConfigHash, "0x"))
 		if err != nil {
 			return nil, fmt.Errorf("shard %q configuration hash: %w", sh.ShardID, err)
@@ -1121,6 +1106,7 @@ func proofTopologyFromConfig(conf *config.BFTConfig) (proofmaterial.TopologyProv
 	if err != nil {
 		return nil, err
 	}
+	t.SetFollowing(following)
 	return t, nil
 }
 
@@ -1169,24 +1155,221 @@ func (c *BFTClientImpl) noteAuthenticated(ctx context.Context, uc *types.Unicity
 		c.logger.WithContext(ctx).Warn("failed to republish the admitted root peers, will retry", "error", err.Error())
 		c.catchup.RetryLater(time.Second)
 	}
-	c.noteShardConfSwitch(ctx, uc)
 }
 
-// noteShardConfSwitch logs the first authenticated certificate of the next shard configuration, once.
-// It marks the root's switch, not this node's handling of the certificate: from then on the root
-// certifies the shard under the next configuration, and the next file can be made
-// BFT_SHARD_CONF_FILE. Before it, the root may still answer a handshake with a certificate of the
-// current configuration.
-func (c *BFTClientImpl) noteShardConfSwitch(ctx context.Context, uc *types.UnicityCertificate) {
-	if c.nextShardConfHash == nil || !bytes.Equal(uc.ShardConfHash, c.nextShardConfHash) ||
-		!c.nextShardConfSeen.CompareAndSwap(false, true) {
+// SetShardConfSource makes the client follow the shard's configuration across a live change (validator-registry kinds 6 and 8): a
+// certificate that authenticates and commits to a configuration this client does not know is dropped, its hash is resolved off the message
+// loop through the source (the answer must hash to the sealed value), and the certificate is re-admitted. The newest configuration an accepted
+// certificate commits to is persisted (BFT_SHARD_CONF_CHECKPOINT_FILE) and resumed from at restart. Without a source the client keeps verifying
+// against the configuration it started with. Call before Start.
+func (c *BFTClientImpl) SetShardConfSource(src ShardConfSource) {
+	c.setShardConfSource(src, true)
+}
+
+// setShardConfSource is SetShardConfSource; autostart runs the worker on the first lookup (every source installed through the public setter
+// and the constructor), tests that step the worker themselves turn it off.
+func (c *BFTClientImpl) setShardConfSource(src ShardConfSource, autostart bool) {
+	if src == nil || c.conf == nil || c.conf.ShardConf == nil {
 		return
 	}
-	c.logger.WithContext(ctx).Info("First certificate of the next shard configuration authenticated: "+
-		"BFT_NEXT_SHARD_CONF_FILE can now become BFT_SHARD_CONF_FILE",
-		"partitionRound", uc.GetRoundNumber(),
-		"rootRound", uc.GetRootRoundNumber(),
-		"shardConfHash", hex.EncodeToString(uc.ShardConfHash))
+	f := newShardConfFollower(src, c.conf.ShardConf, c.authn.currentConfHash())
+	f.autostart = autostart
+	f.deliver = c.redeliver
+	f.checkpoint = c.conf.ShardConfCheckpointFile
+	c.authn.withShardConfFollower(f, c.authn.currentConfHash())
+	c.follow = f
+	c.reinject = make(chan any, 16)
+	c.followTopology()
+	if f.checkpoint != "" {
+		f.restoreKnown(f.checkpoint)
+		verify := func(uc *types.UnicityCertificate) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			return c.authn.beginIntake(ctx).verifyUCPinned(uc, c.partitionID, c.shardID, nil)
+		}
+		if err := f.restore(f.checkpoint, verify); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				c.logger.Warn("Ignoring the shard configuration checkpoint", "file", f.checkpoint, "error", err.Error())
+			}
+		} else if latest := f.latestHash(); latest != nil {
+			c.authn.setPublishedConfHash(latest)
+		}
+	}
+}
+
+// redeliver hands a response that was deferred for its configuration back to the message loop, and reports whether it was taken: a full
+// channel leaves it with the follower, which offers it again on its next pass (it is never dropped for a full channel).
+func (c *BFTClientImpl) redeliver(m any) bool {
+	if cb, ok := m.(*confCallback); ok {
+		go cb.fn() // a resolution a consumer (the proof publisher at startup) waits for: it runs off the follower's mutex
+		return true
+	}
+	select {
+	case c.reinject <- m:
+		return true
+	default:
+		return false
+	}
+}
+
+// confCallback is a waiter that runs a function once its lookup resolves (not a response to replay).
+type confCallback struct {
+	fn          func()
+	stillNeeded func() bool // catalog check only, called under the follower mutex at expiry
+}
+
+// PendingViewConfigs implements proofpub.ViewConfigs: the stored view of the durable finalized block is authenticated by its seal first (the
+// pins aside), then every following shard whose leaf commits to a configuration this client has not resolved gets a lookup on the existing
+// worker. It reports whether resolution was queued. While the view is still needed,
+// whenResolved runs once after all the configurations have been resolved.
+func (c *BFTClientImpl) PendingViewConfigs(view []byte, uc *types.UnicityCertificate, verifier types.SealVerifier, stillNeeded func() bool, whenResolved func()) bool {
+	topo, static := c.proofTopology.(*proofmaterial.StaticTopology)
+	if !static || c.follow == nil || verifier == nil {
+		return false
+	}
+	if _, _, err := proofmaterial.ValidateView(view, uc, verifier, nil); err != nil {
+		return false
+	}
+	decoded, err := types.DecodePartitionViewV1(view)
+	if err != nil {
+		return false
+	}
+	type need struct {
+		shard types.ShardID
+		hash  []byte
+		hints []uint64
+	}
+	var needs []need
+	for _, leaf := range decoded.Leaves {
+		pin, ok := topo.Pin(leaf.ShardID)
+		if !ok || !topo.Following(leaf.ShardID) || bytes.Equal(pin, leaf.ShardConfHash) || c.follow.isKnown(leaf.ShardID, leaf.ShardConfHash) {
+			continue
+		}
+		n := need{shard: leaf.ShardID, hash: leaf.ShardConfHash}
+		if leaf.InputRecord != nil {
+			n.hints = []uint64{leaf.InputRecord.Epoch + 1, leaf.InputRecord.Epoch}
+		}
+		needs = append(needs, n)
+	}
+	if len(needs) == 0 {
+		return false
+	}
+	var remaining atomic.Int32
+	remaining.Store(int32(len(needs)))
+	done := func() {
+		if remaining.Add(-1) == 0 {
+			whenResolved()
+		}
+	}
+	// One callback per registration set lets a later refusal withdraw just
+	// this view's waiters. A refused need never decrements remaining, so
+	// callbacks already handed back cannot complete an abandoned set.
+	cb := &confCallback{fn: done, stillNeeded: stillNeeded}
+	queued := 0
+	for _, n := range needs {
+		switch c.follow.request(n.shard, n.hash, n.hints, cb) {
+		case confQueued:
+			queued++
+		case confKnown:
+			// resolved meanwhile. If it was the last outstanding need: with nothing queued there is nothing to defer (the caller revalidates); with
+			// lookups queued whose callbacks already ran, this registration is what completes the set, so the callback runs now.
+			if remaining.Add(-1) == 0 {
+				if queued == 0 {
+					return false
+				}
+				whenResolved()
+				return true
+			}
+		case confRefused:
+			if queued > 0 {
+				c.follow.cancelCallback(cb)
+			}
+			c.logger.Warn("A stored partition view could not be deferred: shard configuration lookups are at capacity", "shard", n.shard.String())
+			return false
+		}
+	}
+	return queued > 0
+}
+
+// followTopology connects the pinned consolidation topology (when there is one) to the configurations this client resolved: its shards
+// marked as following move with them, in live intake and in the stored views the publisher revalidates alike.
+func (c *BFTClientImpl) followTopology() {
+	if t, ok := c.proofTopology.(*proofmaterial.StaticTopology); ok && c.follow != nil {
+		t.SetKnown(c.follow.isKnown)
+	}
+}
+
+// publishConf makes the configuration an accepted certificate commits to the live configuration (and persists it).
+func (c *BFTClientImpl) publishConf(uc *types.UnicityCertificate) {
+	if c.follow == nil {
+		return
+	}
+	if pdr, ok, err := c.follow.publish(uc); ok {
+		c.authn.setPublishedConfHash(uc.ShardConfHash)
+		if err != nil {
+			c.logger.Warn("Could not persist the shard configuration checkpoint: a restart resolves the configuration again", "error", err.Error())
+		}
+		c.logger.Info("Shard configuration changed", "epoch", pdr.Epoch, "configHash", hex.EncodeToString(uc.ShardConfHash))
+	}
+}
+
+// noteViewConfigs records which configurations the latest staged view needed (one per shard, replacing the previous view's), so the
+// persisted set holds exactly what a restart needs to validate it again.
+func (c *BFTClientImpl) noteViewConfigs(cr *certification.CertificationResponse) {
+	topo, static := c.proofTopology.(*proofmaterial.StaticTopology)
+	if !static || c.follow == nil {
+		return
+	}
+	view, err := types.DecodePartitionViewV1(cr.PartitionView)
+	if err != nil {
+		return
+	}
+	needed := map[string][]byte{}
+	for _, leaf := range view.Leaves {
+		if pin, ok := topo.Pin(leaf.ShardID); ok && topo.Following(leaf.ShardID) && !bytes.Equal(pin, leaf.ShardConfHash) {
+			needed[leaf.ShardID.Key()] = bytes.Clone(leaf.ShardConfHash)
+		}
+	}
+	if len(needed) > 0 {
+		c.follow.setNeeded(needed, cr.UC.GetRootRoundNumber())
+	}
+}
+
+// deferViewForConfigs reports whether the view of a response must wait for configurations to be resolved: a leaf of a shard whose pin is
+// marked as following and differs from the seal-authenticated hash the leaf commits to, which this client has not resolved yet. Its lookup is
+// queued with the response registered, so the sidecar is handed back for another attempt once the configuration is known (the topology
+// itself applies the same rule, in live intake and in the stored views the publisher revalidates).
+func (c *BFTClientImpl) deferViewForConfigs(cr *certification.CertificationResponse, op *authOp) (deferred, refused bool) {
+	topo, static := c.proofTopology.(*proofmaterial.StaticTopology)
+	if !static || c.follow == nil {
+		return false, false
+	}
+	if _, _, err := proofmaterial.ValidateView(cr.PartitionView, &cr.UC, op.sealVerifier(), nil); err != nil {
+		return false, false // the ordinary validation reports why
+	}
+	view, err := types.DecodePartitionViewV1(cr.PartitionView)
+	if err != nil {
+		return false, false
+	}
+	pending, refusedAny := false, false
+	for _, leaf := range view.Leaves {
+		pin, ok := topo.Pin(leaf.ShardID)
+		if !ok || !topo.Following(leaf.ShardID) || bytes.Equal(pin, leaf.ShardConfHash) || c.follow.isKnown(leaf.ShardID, leaf.ShardConfHash) {
+			continue
+		}
+		var hints []uint64
+		if leaf.InputRecord != nil {
+			hints = []uint64{leaf.InputRecord.Epoch + 1, leaf.InputRecord.Epoch}
+		}
+		switch c.follow.request(leaf.ShardID, leaf.ShardConfHash, hints, cr) {
+		case confRefused:
+			c.logger.Warn("A partition view could not be deferred for a sibling shard configuration: lookups are at capacity", "shard", leaf.ShardID.String())
+			refusedAny = true
+		case confQueued:
+			pending = true
+		}
+	}
+	return pending, refusedAny
 }
 
 // ProofTopology returns the optional independently pinned topology (nil: none configured).
@@ -1212,6 +1395,7 @@ func (c *BFTClientImpl) SetProofMaterialSink(sink proofmaterial.Sink) {
 // partition views. Call before Start.
 func (c *BFTClientImpl) SetProofTopologyProvider(p proofmaterial.TopologyProvider) {
 	c.proofTopology = p
+	c.followTopology()
 }
 
 // stagePartitionView validates the sidecar of an already authenticated UC and stages it.
@@ -1224,28 +1408,38 @@ func (c *BFTClientImpl) stagePartitionView(ctx context.Context, cr *certificatio
 }
 
 // stagePartitionViewOp is stagePartitionView within the intake operation "op".
-func (c *BFTClientImpl) stagePartitionViewOp(ctx context.Context, op *authOp, cr *certification.CertificationResponse) {
+func (c *BFTClientImpl) stagePartitionViewOp(ctx context.Context, op *authOp, cr *certification.CertificationResponse) (staged bool) {
 	if cr.PartitionView == nil {
-		return
+		return false
 	}
 	if proofmaterial.IsUnshardedUC(&cr.UC) {
 		// the UC of an unsharded partition is complete by itself: the sidecar of a one-leaf
 		// partition is neither validated, staged, persisted nor served
 		metrics.BFTPartitionViewTotal.WithLabelValues("unsharded_skipped").Inc()
-		return
+		return false
+	}
+	if deferred, refused := c.deferViewForConfigs(cr, op); deferred || refused {
+		// a view that no lookup retained is refused, not pending
+		label := "config_pending"
+		if refused && !deferred { // a lookup that holds the view hands it back; refused only when none does
+			label = "config_refused"
+		}
+		metrics.BFTPartitionViewTotal.WithLabelValues(label).Inc()
+		return false
 	}
 	result, view, err := proofmaterial.ValidateView(cr.PartitionView, &cr.UC, op.sealVerifier(), c.proofTopology)
 	metrics.BFTPartitionViewTotal.WithLabelValues(result).Inc()
 	if err != nil {
 		c.logger.WithContext(ctx).Warn("Ignoring partition view sidecar",
 			"result", result, "error", truncate(err.Error(), 200), "rootRound", cr.UC.GetRootRoundNumber())
-		return
+		return false
 	}
 	digest, _, err := proofmaterial.DigestOfUC(&cr.UC)
 	if err != nil {
-		return
+		return false
 	}
 	c.proofStaging.Put(digest, view)
+	return true
 }
 
 func truncate(s string, n int) string {
@@ -1533,6 +1727,53 @@ func (c *BFTClientImpl) abandonProposedBlockLocked(ctx context.Context, reason s
 	return nil
 }
 
+// pendingRequest is the signed request of the round in flight and the state of its re-submission.
+type pendingRequest struct {
+	round   uint64
+	req     *certification.BlockCertificationRequest
+	sentAt  time.Time // the last submission
+	resends int
+}
+
+// The request of a round is pending from its submission until a UC of that round or later arrives. The root answers a handshake (and any delivery) with the UC it
+// holds for this shard; when that is the very UC this node holds (the same partition round and the same root round) while a request is pending, the root has not
+// taken the request (a handoff blackout, a restart of a root, a lost message) and nothing else will make it: the node would wait for the root's T2 timeout. The
+// same signed bytes are submitted again: never re-signed or rebuilt, so the root sees a repeat of the request it may already have, never a second request.
+const (
+	ResubmitMinInterval = 5 * time.Second // between two submissions of the same request
+	MaxResubmits        = 10              // re-sends of one request; counters start anew with every request
+)
+
+// resubmitPendingLocked is called with ucProcessingMutex held for a UC which is a duplicate of the held one, with the technical record tr. It reports whether it
+// submitted.
+func (c *BFTClientImpl) resubmitPendingLocked(ctx context.Context, uc *types.UnicityCertificate, luc *types.UnicityCertificate, tr *certification.TechnicalRecord) bool {
+	p := c.pending
+	if p == nil || c.proposedBlock == nil || tr == nil || luc == nil || p.req == nil {
+		return false
+	}
+	if uc.GetRoundNumber() != luc.GetRoundNumber() || uc.GetRootRoundNumber() != luc.GetRootRoundNumber() {
+		return false
+	}
+	if c.proposedBlock.Index == nil || c.proposedBlock.Index.Uint64() != p.round || p.round != tr.Round {
+		return false
+	}
+	now := c.clock()
+	if now.Sub(p.sentAt) < ResubmitMinInterval || p.resends >= MaxResubmits {
+		return false
+	}
+	p.resends++
+	p.sentAt = now
+	c.certRequestTime.Store(now.UnixNano())
+	c.logger.WithContext(ctx).Info("Re-submitting the pending certification request: the root repeats the UC and still waits for this round",
+		"round", p.round, "attempt", p.resends)
+	if err := c.submit(ctx, p.req, luc); err != nil {
+		metrics.BFTErrorsTotal.Inc()
+		c.logger.WithContext(ctx).Warn("Re-submitting the pending certification request failed", "round", p.round, "error", err.Error())
+		return false
+	}
+	return true
+}
+
 func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNumber *api.BigInt) (bool, error) {
 	loader, ok := c.roundManager.(DurableProposalLoader)
 	if !ok {
@@ -1649,8 +1890,32 @@ func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *mod
 	c.logger.WithContext(ctx).Info(fmt.Sprintf("Round %d sending block certification request to root chain, IR hash %X",
 		req.InputRecord.RoundNumber, req.InputRecord.Hash))
 
-	if c.deliver != nil {
-		return c.deliver(ctx, req, luc)
+	c.pending = &pendingRequest{round: roundNumber, req: req, sentAt: c.clock()}
+	return c.submit(ctx, req, luc)
+}
+
+// submit hands the signed request to the root nodes of the committee of luc.
+func (c *BFTClientImpl) submit(ctx context.Context, req *certification.BlockCertificationRequest, luc *types.UnicityCertificate) error {
+	deliver := c.deliver
+	if deliver != nil {
+		return deliver(ctx, req, luc)
+	}
+	return c.submitSigned(ctx, req, luc)
+}
+
+func (c *BFTClientImpl) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *BFTClientImpl) submitSigned(ctx context.Context, req *certification.BlockCertificationRequest, luc *types.UnicityCertificate) error {
+	c.mu.Lock()
+	bftNetwork := c.network
+	c.mu.Unlock()
+	if bftNetwork == nil {
+		return errors.New("BFT client network is not initialized")
 	}
 	tb, err := c.authn.trustBase(ctx, luc.GetRootEpoch())
 	if err != nil {
@@ -1721,15 +1986,11 @@ func (c *BFTClientImpl) verifyLocalRootExtendsLatestUC(ctx context.Context, luc 
 	if err != nil {
 		return nil, fmt.Errorf("failed to read local committed SMT state: %w", err)
 	}
-	if luc.GetRoundNumber() == 0 && len(luc.InputRecord.Hash) == 0 && localBlockNumber == nil {
-		return localRoot, nil
-	}
 	if behindWithCertifiedRoot(luc, localRoot, localBlockNumber) {
 		c.logBehindWithCertifiedRoot(ctx, luc, localBlockNumber)
 		return localRoot, nil
 	}
-	if localBlockNumber == nil || localBlockNumber.Cmp(api.NewBigIntFromUint64(luc.GetRoundNumber()).Int) != 0 ||
-		!bytes.Equal(localRoot, luc.InputRecord.Hash) {
+	if !matchesCertifiedState(luc, api.NewBigIntFromUint64(luc.GetRoundNumber()), localRoot, localBlockNumber) {
 		return nil, fmt.Errorf("%w: local block %v root %x, latest UC block %d root %x",
 			ErrCertifiedStateMismatch, localBlockNumber, localRoot, luc.GetRoundNumber(), luc.InputRecord.Hash)
 	}

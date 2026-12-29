@@ -49,6 +49,19 @@ func (c *Catalog) markLatestUnavailableLocked(number *api.BigInt, round uint64) 
 	c.curView = nil
 }
 
+// NeedsPartitionView reports whether this exact retained certification still
+// lacks a partition view. It takes no reader pin, even for historical blocks.
+func (c *Catalog) NeedsPartitionView(block BlockIdentity, root []byte, digest [sha256.Size]byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.findLocked(block, root)
+	if v == nil {
+		return false
+	}
+	a := v.attIdx.get(digest)
+	return a != nil && a.view == nil
+}
+
 // ViewForDigest returns the identity and root of the retained view which holds the
 // certification with exactly this UC digest (SHA-256 of its encoding), without pinning
 // it. The digest identifies the certification exactly, so a late partition view reaches

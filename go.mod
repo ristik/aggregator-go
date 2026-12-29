@@ -15,7 +15,7 @@ require (
 	github.com/testcontainers/testcontainers-go v0.40.0
 	github.com/testcontainers/testcontainers-go/modules/mongodb v0.39.0
 	github.com/testcontainers/testcontainers-go/modules/redis v0.40.0
-	github.com/unicitynetwork/bft-core v1.1.1-0.20261021121301-f8a0787aa7a1
+	github.com/unicitynetwork/bft-core v1.1.1-0.20261019010732-0800b70ef621
 	github.com/unicitynetwork/bft-go-base v1.2.0
 	go.mongodb.org/mongo-driver v1.17.4
 	go.opentelemetry.io/otel/metric v1.38.0
@@ -272,6 +272,6 @@ require (
 	rsc.io/tmplfunc v0.0.3 // indirect
 )
 
-// Fork-only (briefs/pos-utb-live-source-plan.md, Q24): the live feeder needs bft-core's gettrustbase, utbstore and the V3 certification response, which exist only in
-// ristik/bft-core. Pinned to integration/enshrined-evm at the bounded V2/V3 receive caps (bft-core#953).
-replace github.com/unicitynetwork/bft-core => github.com/ristik/bft-core v1.1.1-0.20261107234634-f94b4b410059
+// Pin: ristik/bft-core integration/enshrined-evm at the merge of bft-core#1001 (53be38da: gettrustbase uses bft-go-base's response and bundle code). bft-go-base is
+// the upstream module, unreplaced, at v1.2.0.
+replace github.com/unicitynetwork/bft-core => github.com/ristik/bft-core v1.1.1-0.20261109164040-53be38dab1f2

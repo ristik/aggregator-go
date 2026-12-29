@@ -1201,11 +1201,7 @@ func (rm *RoundManager) restoreSmtFromStorage(ctx context.Context) (*api.BigInt,
 		return nil, fmt.Errorf("failed to get SMT node count: %w", err)
 	}
 
-	if totalCount == 0 {
-		return rm.restoreEmptySmtFromStorage(ctx)
-	}
-
-	rm.logger.Info("Found SMT nodes in storage, starting restoration", "totalNodes", totalCount)
+	rm.logger.Info("Restoring SMT nodes from storage", "totalNodes", totalCount)
 
 	snapshot, err := rm.smtBackend.CreateSnapshot(ctx)
 	if err != nil {
@@ -1217,7 +1213,7 @@ func (rm *RoundManager) restoreSmtFromStorage(ctx context.Context) (*api.BigInt,
 	offset := 0
 	restoredCount := 0
 
-	for {
+	for totalCount > 0 {
 		// Load chunk of nodes
 		nodes, err := rm.storage.SmtStorage().GetChunked(ctx, offset, chunkSize)
 		if err != nil {
@@ -1308,41 +1304,6 @@ func (rm *RoundManager) restoreSmtFromStorage(ctx context.Context) (*api.BigInt,
 		return nil, fmt.Errorf("failed to commit restored SMT snapshot: %w", err)
 	}
 
-	return latestBlock.Index, nil
-}
-
-// restoreEmptySmtFromStorage starts from the empty tree when storage holds no SMT nodes. Empty
-// rounds store no nodes, so a history of only empty rounds still ends at a finalized block, with
-// the empty root: the committed block number is restored from it, as for a restored tree, so a
-// later certificate for that block finds the local state at its round.
-func (rm *RoundManager) restoreEmptySmtFromStorage(ctx context.Context) (*api.BigInt, error) {
-	latestBlock, err := rm.storage.BlockStorage().GetLatest(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get latest block for empty SMT restoration: %w", err)
-	}
-	emptyRoot, err := rm.smtBackend.RootHashRaw(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get empty SMT root hash: %w", err)
-	}
-	if latestBlock == nil || !bytes.Equal(emptyRoot, latestBlock.RootHash) {
-		rm.logger.Info("No SMT nodes found in storage, starting with empty tree")
-		return nil, nil
-	}
-
-	snapshot, err := rm.smtBackend.CreateSnapshot(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create empty SMT restoration snapshot: %w", err)
-	}
-	defer snapshot.Discard(ctx)
-	if err := snapshot.Commit(ctx, smtbackend.CommitMetadata{BlockNumber: latestBlock.Index, RootHash: latestBlock.RootHash}); err != nil {
-		return nil, fmt.Errorf("failed to commit empty SMT restoration snapshot: %w", err)
-	}
-	if rm.stateTracker != nil {
-		rm.stateTracker.SetLastSyncedBlock(latestBlock.Index.Int)
-	}
-	rm.logger.Info("No SMT nodes found in storage; latest finalized block has the empty root",
-		"latestBlockNumber", latestBlock.Index.String(),
-		"rootHash", latestBlock.RootHash.String())
 	return latestBlock.Index, nil
 }
 
@@ -1930,6 +1891,7 @@ func (rm *RoundManager) initProofViews(cfg *config.Config, client *bft.BFTClient
 		return nil
 	}
 	rm.proofPub.SetSealVerifier(client.SealVerifier)
+	rm.proofPub.SetViewConfigs(client)
 	rm.proofPub.SetNotify(rm.notifyWaiters)
 	client.SetProofMaterialSink(rm.proofPub)
 	return nil
