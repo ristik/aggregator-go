@@ -171,7 +171,7 @@ type (
 	}
 
 	DurableProposalValidator interface {
-		ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte) (bool, error)
+		ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte, mode ProofMode) (bool, ConsistencyProof, error)
 	}
 
 	DurableProposalAbandoner interface {
@@ -1792,6 +1792,7 @@ func (c *BFTClientImpl) abandonProposedBlockLocked(ctx context.Context, reason s
 	}
 	c.proposedBlock = nil
 	c.resumedDurableProposal = false
+	c.pending = nil
 	return nil
 }
 
@@ -1824,6 +1825,13 @@ func (c *BFTClientImpl) resubmitPendingLocked(ctx context.Context, uc *types.Uni
 	}
 	if c.proposedBlock.Index == nil || c.proposedBlock.Index.Uint64() != p.round || p.round != tr.Round {
 		return false
+	}
+	if c.proofConfig.Load() != nil {
+		ir := p.req.InputRecord
+		if ir.Epoch != tr.Epoch || ir.Timestamp != referenceTimeFromUC(luc) ||
+			!bytes.Equal(ir.PreviousHash, luc.InputRecord.Hash) || (p.req.ZkProof != nil) != c.ProofMode().Enabled {
+			return false
+		}
 	}
 	now := c.clock()
 	if now.Sub(p.sentAt) < ResubmitMinInterval || p.resends >= MaxResubmits {
@@ -1869,12 +1877,14 @@ func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNu
 		return false, err
 	}
 	valid := proposalExtendsCertifiedState(block, luc, baseRoot) && block.ReferenceTime == referenceTimeFromUC(luc)
-	if valid && len(block.ProposalBaseRoot) == 0 {
+	mode := c.ProofMode()
+	var proof ConsistencyProof
+	if valid && (mode.Enabled || len(block.ProposalBaseRoot) == 0) {
 		validator, ok := c.roundManager.(DurableProposalValidator)
 		if !ok {
-			return false, errors.New("cannot validate legacy durable proposal base")
+			return false, errors.New("cannot validate durable proposal")
 		}
-		valid, err = validator.ValidateDurableProposal(ctx, block, baseRoot)
+		valid, proof, err = validator.ValidateDurableProposal(ctx, block, baseRoot, mode)
 		if err != nil {
 			return false, fmt.Errorf("failed to validate durable proposal %s: %w", block.Index.String(), err)
 		}
@@ -1898,7 +1908,7 @@ func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNu
 	c.proposedBlock = block
 	c.resumedDurableProposal = true
 	c.certRequestTime.Store(time.Now().UnixNano())
-	if err := c.sendCertificationRequest(ctx, block); err != nil {
+	if err := c.sendCertificationRequest(ctx, block, proof); err != nil {
 		metrics.BFTErrorsTotal.Inc()
 		return true, fmt.Errorf("failed to resend durable proposal %s: %w", block.Index.String(), err)
 	}
@@ -1916,7 +1926,7 @@ func proposalExtendsCertifiedState(block *models.Block, luc *types.UnicityCertif
 	return parentMatches && (len(block.ProposalBaseRoot) == 0 || bytes.Equal(block.ProposalBaseRoot, baseRoot))
 }
 
-func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *models.Block) error {
+func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *models.Block, proof ConsistencyProof) error {
 	luc, err := c.waitForLatestUC(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to prepare certification request: %w", err)
@@ -1944,7 +1954,7 @@ func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *mod
 		return errors.New("BFT client network is not initialized")
 	}
 
-	// send new input record for certification
+	// Build the certification request.
 	req := &certification.BlockCertificationRequest{
 		PartitionID: c.PartitionID(),
 		ShardID:     c.ShardID(),
@@ -1952,8 +1962,19 @@ func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *mod
 		InputRecord: inputRecord,
 	}
 
-	if err = req.Sign(signer); err != nil {
-		return fmt.Errorf("failed to sign certification request: %w", err)
+	if pending := c.pending; pending != nil && pending.round == roundNumber &&
+		pending.req.InputRecord.Epoch == inputRecord.Epoch &&
+		pending.req.InputRecord.Timestamp == inputRecord.Timestamp &&
+		bytes.Equal(pending.req.InputRecord.PreviousHash, inputRecord.PreviousHash) &&
+		bytes.Equal(pending.req.InputRecord.Hash, inputRecord.Hash) &&
+		bytes.Equal(pending.req.ZkProof, proof.Bytes) && pending.req.BlockSize == proof.Count {
+		if err := c.checkProofMode(req, proof); err != nil {
+			return err
+		}
+		return c.submit(ctx, pending.req, luc)
+	}
+	if err := c.signRequest(req, signer, proof); err != nil {
+		return fmt.Errorf("failed to prepare signed certification request: %w", err)
 	}
 	c.logger.WithContext(ctx).Info(fmt.Sprintf("Round %d sending block certification request to root chain, IR hash %X",
 		req.InputRecord.RoundNumber, req.InputRecord.Hash))
@@ -2066,6 +2087,10 @@ func (c *BFTClientImpl) verifyLocalRootExtendsLatestUC(ctx context.Context, luc 
 }
 
 func (c *BFTClientImpl) CertificationRequest(ctx context.Context, block *models.Block) error {
+	return c.CertificationRequestWithProof(ctx, block, ConsistencyProof{})
+}
+
+func (c *BFTClientImpl) CertificationRequestWithProof(ctx context.Context, block *models.Block, proof ConsistencyProof) error {
 	c.logger.WithContext(ctx).Info("CertificationRequest called",
 		"blockNumber", block.Index.String(),
 		"rootHash", block.RootHash.String(),
@@ -2125,7 +2150,7 @@ func (c *BFTClientImpl) CertificationRequest(ctx context.Context, block *models.
 		"blockNumber", block.Index.String(),
 		"roundNumber", block.Index.Uint64())
 
-	if err := c.sendCertificationRequest(ctx, block); err != nil {
+	if err := c.sendCertificationRequest(ctx, block, proof); err != nil {
 		if errors.Is(err, ErrCertifiedStateMismatch) || errors.Is(err, ErrStaleCertificationRound) {
 			// A preflight refusal did not submit this proposal. Its storage
 			// owner will abandon it; do not retain it in the UC handler.

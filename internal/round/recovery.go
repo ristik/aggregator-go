@@ -218,43 +218,57 @@ func (rm *RoundManager) LoadDurableProposal(ctx context.Context, blockNumber *ap
 	return nil, false, nil
 }
 
-// ValidateDurableProposal checks a legacy proposal against the authenticated base
-// root. Reconstruct only its stored leaves, never the entire tree or history.
-func (rm *RoundManager) ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte) (bool, error) {
+// ValidateDurableProposal replays the stored records against the authenticated base.
+func (rm *RoundManager) ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte, mode bft.ProofMode) (bool, bft.ConsistencyProof, error) {
+	var proof bft.ConsistencyProof
 	records, err := loadAggregatorRecordsForBlockAnyFinalization(ctx, rm.storage, block)
 	if err != nil {
-		return false, err
+		return false, proof, err
 	}
 	_, leaves, err := stateIDsAndLeavesFromAggregatorRecords(records)
 	if err != nil {
-		return false, err
+		return false, proof, err
 	}
 	for _, record := range records {
 		if record.ReferenceTime != block.ReferenceTime {
-			return false, nil
+			return false, proof, nil
 		}
 	}
 	rm.finalizationMu.RLock()
 	defer rm.finalizationMu.RUnlock()
 	snapshot, err := rm.smtBackend.CreateSnapshot(ctx)
 	if err != nil {
-		return false, err
+		return false, proof, err
 	}
 	defer snapshot.Discard(ctx)
 	if !bytes.Equal(snapshot.BaseRoot(), baseRoot) {
-		return false, fmt.Errorf("committed state changed while checking durable proposal %s", block.Index.String())
+		return false, proof, fmt.Errorf("committed state changed while checking durable proposal %s", block.Index.String())
 	}
-	if len(leaves) == 0 {
-		return bytes.Equal(baseRoot, block.RootHash), nil
+	root := baseRoot
+	if len(leaves) != 0 {
+		result, err := snapshot.AddLeavesClassified(ctx, leaves)
+		if err != nil {
+			return false, proof, err
+		}
+		if err := result.ValidateAllAccepted(len(leaves)); err != nil {
+			return false, proof, nil
+		}
+		root = result.CandidateRoot
 	}
-	result, err := snapshot.AddLeavesClassified(ctx, leaves)
-	if err != nil {
-		return false, err
+	if !bytes.Equal(root, block.RootHash) {
+		return false, proof, nil
 	}
-	if err := result.ValidateAllAccepted(len(leaves)); err != nil {
-		return false, nil
+	if mode.Enabled {
+		pairs := make([]smtbackend.ConsistencyLeaf, len(records))
+		for i, record := range records {
+			pairs[i] = smtbackend.ConsistencyLeaf{StateID: record.StateID, TransactionHash: record.CertificationData.TransactionHash}
+		}
+		proof, err = rm.buildProof(ctx, snapshot, mode, block.Index, block.ReferenceTime, root, pairs)
+		if err != nil {
+			return false, proof, err
+		}
 	}
-	return bytes.Equal(result.CandidateRoot, block.RootHash), nil
+	return true, proof, nil
 }
 
 type aggregatorRecordAnyFinalizationStorage interface {

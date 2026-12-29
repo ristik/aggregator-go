@@ -1,0 +1,120 @@
+package round
+
+import (
+	"context"
+	"encoding/binary"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/unicitynetwork/aggregator-go/internal/bft"
+	"github.com/unicitynetwork/aggregator-go/internal/models"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil"
+	"github.com/unicitynetwork/aggregator-go/pkg/api"
+)
+
+type proofTestClient struct {
+	*ucLockClient
+	limit  int
+	proofs chan bft.ConsistencyProof
+}
+
+func (c *proofTestClient) ProofMode() bft.ProofMode {
+	return bft.ProofMode{Enabled: true, Epoch: 1}
+}
+
+func (c *proofTestClient) ProofLimit(uint64, uint64, []byte, uint64) (int, error) {
+	return c.limit, nil
+}
+
+func (c *proofTestClient) CertificationRequestWithProof(ctx context.Context, block *models.Block, proof bft.ConsistencyProof) error {
+	c.proofs <- proof
+	return c.CertificationRequest(ctx, block)
+}
+
+func TestConsistencyProofRoundAndReplay(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		name := "first"
+		if empty {
+			name = "empty"
+		}
+		t.Run(name, func(t *testing.T) {
+			rm, client, fatal := newSameRoundTestManager(t, "test_consistency_"+name)
+			c := &proofTestClient{ucLockClient: client, limit: 1024, proofs: make(chan bft.ConsistencyProof, 1)}
+			rm.bftClient = c
+			rm.config.Processing.CollectMiniBatchSize = 1
+			if !empty {
+				first := testCommitment(t)
+				rm.commitmentStream <- first
+				conflict := testCommitment(t)
+				conflict.CertificationData.TransactionHash = first.StateID
+				rm.commitmentStream <- conflict
+				rm.commitmentStream <- testutil.CreateTestCertificationRequest(t, "second")
+			}
+			require.NoError(t, rm.StartNewRound(t.Context(), api.NewBigIntFromUint64(1), 1755000000))
+			block := requireProposalAtBoundary(t, client.sent, fatal)
+			proof := <-c.proofs
+			if empty {
+				require.Equal(t, []byte{0, 0, 0, 0}, proof.Bytes)
+			} else {
+				require.EqualValues(t, 2, binary.BigEndian.Uint32(proof.Bytes))
+				require.Contains(t, string(proof.Bytes), string(testCommitment(t).CertificationData.TransactionHash))
+			}
+			valid, replay, err := rm.ValidateDurableProposal(t.Context(), block, block.ProposalBaseRoot, c.ProofMode())
+			require.NoError(t, err)
+			require.True(t, valid)
+			require.Equal(t, proof, replay)
+			c.limit = 3
+			_, _, err = rm.ValidateDurableProposal(t.Context(), block, block.ProposalBaseRoot, c.ProofMode())
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestConsistencyProofPrecollectorPrefix(t *testing.T) {
+	rm, client, _ := newSameRoundTestManager(t, "test_consistency_prefix")
+	c := &proofTestClient{ucLockClient: client, limit: 71}
+	rm.bftClient = c
+	cp := rm.newActivePrecollector(api.NewBigIntFromUint64(1))
+	first := testCommitment(t)
+	second := testutil.CreateTestCertificationRequest(t, "second")
+	cp.initial = []*models.CertificationRequest{first, second}
+	snapshot, err := rm.smtBackend.CreateSnapshot(t.Context())
+	require.NoError(t, err)
+	cp.Start(t.Context(), snapshot)
+	defer cp.Stop()
+	result, err := cp.advance(1755000000, c.ProofMode())
+	require.NoError(t, err)
+	defer result.snapshot.Discard(t.Context())
+	require.Equal(t, []*models.CertificationRequest{first}, result.commitments)
+	require.Len(t, result.proof.Bytes, 71)
+	require.Equal(t, byte(1), result.proof.Bytes[70])
+	require.Zero(t, second.ReferenceTime-1755000000)
+	c.limit = 1024
+	next, err := cp.advance(1755000001, c.ProofMode())
+	require.NoError(t, err)
+	defer next.snapshot.Discard(t.Context())
+	require.Equal(t, []*models.CertificationRequest{second}, next.commitments)
+	require.EqualValues(t, 1755000001, second.ReferenceTime)
+	require.EqualValues(t, 1, next.proof.Count)
+}
+
+func TestConsistencyProofOrdinaryPrefix(t *testing.T) {
+	rm, client, fatal := newSameRoundTestManager(t, "test_consistency_ordinary_prefix")
+	c := &proofTestClient{ucLockClient: client, limit: 71, proofs: make(chan bft.ConsistencyProof, 1)}
+	rm.bftClient = c
+	rm.config.Processing.CollectPhaseDuration = 50 * time.Millisecond
+	first := testCommitment(t)
+	second := testutil.CreateTestCertificationRequest(t, "second")
+	rm.commitmentStream <- first
+	rm.commitmentStream <- second
+	require.NoError(t, rm.StartNewRound(t.Context(), api.NewBigIntFromUint64(1), 1755000000))
+	block := requireProposalAtBoundary(t, client.sent, fatal)
+	require.Len(t, (<-c.proofs).Bytes, 71)
+	require.Equal(t, []*models.CertificationRequest{first}, rm.GetCurrentRound().Commitments)
+	require.Equal(t, []*models.CertificationRequest{second}, rm.deferredCommitments)
+	records, err := loadAggregatorRecordsForBlockAnyFinalization(t.Context(), rm.storage, block)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	require.Equal(t, first.StateID, records[0].StateID)
+}

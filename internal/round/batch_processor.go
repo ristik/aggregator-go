@@ -78,7 +78,9 @@ func (rm *RoundManager) processMiniBatchForRound(ctx context.Context, round *Rou
 		metrics.SMTAddLeavesDuration.Observe(time.Since(smtStart).Seconds())
 		round.PendingLeaves = append(round.PendingLeaves, addedLeaves...)
 		round.PendingCommitments = append(round.PendingCommitments, addedCommitments...)
-		rm.markProofsPending(addedCommitments)
+		if !round.proof.Mode.Enabled {
+			rm.markProofsPending(addedCommitments)
+		}
 		return append(expired, dropped...), nil
 	}
 
@@ -178,7 +180,13 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 		rm.logger.WithContext(ctx).Info("Sending certification request to BFT client",
 			"blockNumber", blockNumber.String(),
 			"bftClientType", fmt.Sprintf("%T", rm.bftClient))
-		if err := rm.bftClient.CertificationRequest(ctx, block); err != nil {
+		var err error
+		if round.proof.Mode.Enabled {
+			err = rm.bftClient.(proofClient).CertificationRequestWithProof(ctx, block, round.proof)
+		} else {
+			err = rm.bftClient.CertificationRequest(ctx, block)
+		}
+		if err != nil {
 			if errors.Is(err, bft.ErrStaleCertificationRound) || errors.Is(err, bft.ErrCertifiedStateMismatch) {
 				if abandonErr := rm.AbandonDurableProposal(ctx, block); abandonErr != nil {
 					return fmt.Errorf("failed to abandon refused durable proposal: %w", abandonErr)
