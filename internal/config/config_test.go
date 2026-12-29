@@ -570,6 +570,10 @@ func TestUTBConfig(t *testing.T) {
 		err     string
 	}{
 		{name: "off", utb: UTBConfig{}},
+		{name: "genesis only", bft: ptr(bft(7)), utb: UTBConfig{GenesisFile: "g.cbor", GenesisID: pin}, network: 7},
+		{name: "genesis without pin", utb: UTBConfig{GenesisFile: "g.cbor"}, err: "must be set together"},
+		{name: "two files", utb: UTBConfig{GenesisFile: "g.cbor", BundleFile: "b.cbor", GenesisID: pin}, err: "must be set together"},
+		{name: "missing prefix", utb: UTBConfig{GenesisFile: "g.cbor", GenesisID: pin[2:]}, err: "UTB_GENESIS_ID"},
 		{name: "file without pin", utb: UTBConfig{BundleFile: "b.cbor", ExpectedNetwork: 5}, err: "must be set together"},
 		{name: "pin without file", utb: UTBConfig{GenesisID: pin, ExpectedNetwork: 5}, err: "must be set together"},
 		{name: "pin not hex", utb: UTBConfig{BundleFile: "b", GenesisID: "0xzz", ExpectedNetwork: 5}, err: "UTB_GENESIS_ID"},
@@ -691,6 +695,21 @@ func writeJSON(t *testing.T, dir, name string, v any) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestLoadPinnedGenesisWithoutV1Files(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BFT_ENABLED", "true")
+	t.Setenv("BFT_BOOTSTRAP_ADDRESSES", validStandaloneBFTTestConfig().BFT.BootstrapAddresses[0])
+	t.Setenv("BFT_SHARD_CONF_FILE", writeJSON(t, dir, "shard.json", testShardConf(0, 1)))
+	t.Setenv("BFT_TRUST_BASE_FILES", "")
+	t.Setenv("UTB_GENESIS_FILE", filepath.Join(dir, "genesis.cbor"))
+	t.Setenv("UTB_GENESIS_ID", "0x"+strings.Repeat("ab", 32))
+	t.Setenv("UTB_EXPECTED_NETWORK", "3")
+	cfg, err := Load()
+	if err != nil || cfg.UTB.GenesisFile == "" || len(cfg.BFT.TrustBases) != 0 {
+		t.Fatalf("Load with genesis only returned %v, want signed history without V1 files", err)
+	}
 }
 
 // With BFT disabled, a standalone or parent node runs the BFT stub, whose certificates are synthetic and

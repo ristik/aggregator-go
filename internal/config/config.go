@@ -45,11 +45,10 @@ type CommitmentCountConfig struct {
 	Enabled bool `mapstructure:"enabled"` // COMMITMENT_COUNT_ENABLED
 }
 
-// UTBConfig serves the Unicity Trust Base history (signed record version 2) on GET /api/v1/trustbases from a bundle file. Off unless both the file and
-// the genesis pin are set; then GET serves the history and an invalid configuration stops the start (it never falls back to the version 1 trust bases).
-// PUT /api/v1/trustbases and the aggregator's own version 1 trust base are unchanged and do not update the file: a new authority needs a verified
-// replacement bundle and a restart.
+// UTBConfig starts a signed history from a pinned bundle or a single genesis entry.
+// The shared store retains later entries across restarts.
 type UTBConfig struct {
+	GenesisFile string `mapstructure:"genesis_file"` // UTB_GENESIS_FILE
 	// BundleFile is the release bundle (tag 39015), unicity-trustbase.<network>.cbor.
 	BundleFile string `mapstructure:"bundle_file"` // UTB_BUNDLE_FILE
 	// GenesisID is the pinned EntryID of the genesis entry, 0x-prefixed hex, from authenticated operator configuration.
@@ -60,13 +59,15 @@ type UTBConfig struct {
 }
 
 // Enabled reports whether the V2 history is configured.
-func (c UTBConfig) Enabled() bool { return c.BundleFile != "" || c.GenesisID != "" }
+func (c UTBConfig) Enabled() bool {
+	return c.BundleFile != "" || c.GenesisFile != "" || c.GenesisID != ""
+}
 
 // Pin decodes the genesis pin.
 func (c UTBConfig) Pin() ([32]byte, error) {
 	var pin [32]byte
 	b, err := hex.DecodeString(strings.TrimPrefix(c.GenesisID, "0x"))
-	if err != nil || len(b) != len(pin) {
+	if !strings.HasPrefix(c.GenesisID, "0x") || err != nil || len(b) != len(pin) {
 		return pin, fmt.Errorf("UTB_GENESIS_ID must be 0x followed by 64 hex digits")
 	}
 	copy(pin[:], b)
@@ -586,6 +587,16 @@ func Load() (*Config, error) {
 		InactivityTimeout:          getEnvDurationOrDefault("BFT_INACTIVITY_TIMEOUT", "5s"),
 		UTBPollInterval:            getEnvDurationOrDefault("UTB_POLL_INTERVAL", "30s"),
 	}
+	expectedNetwork, err := parseExpectedNetwork(os.Getenv("UTB_EXPECTED_NETWORK"))
+	if err != nil {
+		return nil, err
+	}
+	config.UTB = UTBConfig{
+		BundleFile:      getEnvOrDefault("UTB_BUNDLE_FILE", ""),
+		GenesisFile:     getEnvOrDefault("UTB_GENESIS_FILE", ""),
+		GenesisID:       getEnvOrDefault("UTB_GENESIS_ID", ""),
+		ExpectedNetwork: expectedNetwork,
+	}
 	if config.BFT.Enabled {
 		config.BFT.KeyConf = config.Signing.KeyConf
 		if err := loadConf(getEnvOrDefault("BFT_SHARD_CONF_FILE", "bft-config/shard-conf-7_0.json"), &config.BFT.ShardConf); err != nil {
@@ -597,6 +608,9 @@ func Load() (*Config, error) {
 			}
 		}
 		trustBaseFiles := strings.Split(getEnvOrDefault("BFT_TRUST_BASE_FILES", "bft-config/trust-base.json"), ",")
+		if config.UTB.Enabled() && os.Getenv("BFT_TRUST_BASE_FILES") == "" {
+			trustBaseFiles = nil
+		}
 		config.BFT.TrustBases = make([]types.RootTrustBaseV1, 0, len(trustBaseFiles))
 		for _, file := range trustBaseFiles {
 			trustBaseV1 := types.RootTrustBaseV1{}
@@ -605,16 +619,6 @@ func Load() (*Config, error) {
 			}
 			config.BFT.TrustBases = append(config.BFT.TrustBases, trustBaseV1)
 		}
-	}
-
-	expectedNetwork, err := parseExpectedNetwork(os.Getenv("UTB_EXPECTED_NETWORK"))
-	if err != nil {
-		return nil, err
-	}
-	config.UTB = UTBConfig{
-		BundleFile:      getEnvOrDefault("UTB_BUNDLE_FILE", ""),
-		GenesisID:       getEnvOrDefault("UTB_GENESIS_ID", ""),
-		ExpectedNetwork: expectedNetwork,
 	}
 
 	if err := config.Validate(); err != nil {
@@ -651,8 +655,8 @@ func (c *Config) Validate() error {
 	}
 
 	if c.UTB.Enabled() {
-		if c.UTB.BundleFile == "" || c.UTB.GenesisID == "" {
-			return errors.New("UTB_BUNDLE_FILE and UTB_GENESIS_ID must be set together")
+		if c.UTB.GenesisID == "" || (c.UTB.BundleFile == "") == (c.UTB.GenesisFile == "") {
+			return errors.New("UTB_GENESIS_ID and exactly one of UTB_GENESIS_FILE or UTB_BUNDLE_FILE must be set together")
 		}
 		if _, err := c.UTB.Pin(); err != nil {
 			return err

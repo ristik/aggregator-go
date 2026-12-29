@@ -57,7 +57,8 @@ const (
 
 // LoadConfig is what the operator configures.
 type LoadConfig struct {
-	Path string
+	Path        string // tagged bundle
+	GenesisFile string // canonical genesis entry instead of a bundle
 	// Pin is the genesis EntryID, from authenticated operator configuration; it is never computed from the file.
 	Pin [types.TrustBaseV2IDLen]byte
 	// Network is the network the aggregator serves, from independent configuration (never taken from the bundle).
@@ -118,9 +119,24 @@ func loadBundle(cfg LoadConfig) (*types.TrustBaseBundle, error) {
 	if cfg.Network == 0 {
 		return nil, fmt.Errorf("%w: no expected network configured", ErrLoad)
 	}
-	data, err := readBounded(cfg.Path, cfg.MaxFileBytes)
+	if (cfg.Path == "") == (cfg.GenesisFile == "") {
+		return nil, fmt.Errorf("%w: expected exactly one bundle or genesis entry", ErrLoad)
+	}
+	path := cfg.Path
+	limit := cfg.MaxFileBytes
+	if cfg.GenesisFile != "" {
+		path = cfg.GenesisFile
+		limit = min(limit, types.MaxTrustBaseEntryBytes)
+	}
+	data, err := readBounded(path, limit)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrLoad, err)
+	}
+	if cfg.GenesisFile != "" {
+		data, err = types.EncodeTrustBaseBundle([][]byte{data})
+		if err != nil {
+			return nil, fmt.Errorf("%w: genesis entry: %v", ErrLoad, err)
+		}
 	}
 	b, err := types.DecodeTrustBaseBundle(data, types.TrustBaseLimits{MaxBytes: cfg.MaxFileBytes, MaxEntries: cfg.MaxEntries})
 	if err != nil {

@@ -656,7 +656,9 @@ func loadTrustBaseHistory(ctx context.Context, cfg *config.Config, v1 interfaces
 	if !ok {
 		return nil, errors.New("the configured storage cannot persist the trust-base history; refusing to serve it from memory")
 	}
-	history, err := utb.Open(ctx, utb.LoadConfig{Path: cfg.UTB.BundleFile, Pin: pin, Network: network}, provider.TrustBaseHistoryStore())
+	history, err := utb.Open(ctx, utb.LoadConfig{
+		Path: cfg.UTB.BundleFile, GenesisFile: cfg.UTB.GenesisFile, Pin: pin, Network: network,
+	}, provider.TrustBaseHistoryStore())
 	if err != nil {
 		return nil, err
 	}
