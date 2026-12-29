@@ -61,9 +61,13 @@ func measureConsistency(b *testing.B, tree Backend, count int) {
 		var reads int
 		for range b.N {
 			s, err := tree.CreateSnapshot(ctx)
-			require.NoError(b, err)
+			if err != nil {
+				b.Fatal(err)
+			}
 			r, err := s.AddLeavesClassified(ctx, inputs)
-			require.NoError(b, err)
+			if err != nil {
+				b.Fatal(err)
+			}
 			reads += r.Stats.NodeReads
 			s.Discard(ctx)
 		}
@@ -76,6 +80,11 @@ func measureConsistency(b *testing.B, tree Backend, count int) {
 	require.NoError(b, err)
 	require.NoError(b, r.ValidateAllAccepted(count))
 	b.Run("proof", func(b *testing.B) {
+		var reads int64
+		disk, onDisk := tree.(*DiskBackend)
+		if onDisk {
+			reads = disk.store.Counters().NodePointReads
+		}
 		b.ReportAllocs()
 		var proof []byte
 		b.ResetTimer()
@@ -86,6 +95,10 @@ func measureConsistency(b *testing.B, tree Backend, count int) {
 			}
 		}
 		b.StopTimer()
+		if onDisk {
+			reads = disk.store.Counters().NodePointReads - reads
+		}
+		b.ReportMetric(float64(reads)/float64(b.N), "reads/op")
 		b.ReportMetric(float64(len(proof)), "proof-B/op")
 		env, err := rsmt.DecodeEnvelope(proof)
 		require.NoError(b, err)
