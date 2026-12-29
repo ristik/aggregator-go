@@ -1,8 +1,10 @@
 package bft
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -460,6 +462,72 @@ func openHistory(t *testing.T, raws [][]byte, pin [types.TrustBaseV2IDLen]byte) 
 	h, err := utb.Open(context.Background(), utb.LoadConfig{Path: utbtest.WriteFile(t, "b.cbor", data), Pin: pin, Network: 5}, utbtest.NewMemStore())
 	require.NoError(t, err)
 	return h
+}
+
+type pollFetcher struct {
+	gettrustbase.Fetcher
+	peer   peer.ID
+	fault  string
+	cancel context.CancelFunc
+}
+
+func (f pollFetcher) Page(ctx context.Context, id peer.ID, req *gettrustbase.Request) (*types.TrustBaseResponse, [][]byte, error) {
+	if id != f.peer {
+		return f.Fetcher.Page(ctx, id, req)
+	}
+	switch f.fault {
+	case "offline":
+		return nil, nil, errors.New("offline")
+	case "cancelled":
+		f.cancel()
+		return nil, nil, ctx.Err()
+	case "conflict":
+		resp, entries, err := f.Fetcher.Page(ctx, id, req)
+		resp.EndEntryID = make([]byte, types.TrustBaseV2IDLen)
+		return resp, entries, err
+	case "gap":
+		resp, entries, err := f.Fetcher.Page(ctx, id, req)
+		resp.EffectiveEnd = req.FromEpoch
+		return resp, entries, err
+	default:
+		return &types.TrustBaseResponse{Network: req.Network, Status: types.TrustBaseStatusOK, FromEpoch: req.FromEpoch}, [][]byte{{0xff}}, nil
+	}
+}
+
+func TestPollRecordsCoherentAnswersAndPreservesFailures(t *testing.T) {
+	for _, fault := range []string{"offline", "cancelled", "conflict", "gap", "invalid entry"} {
+		t.Run(fault, func(t *testing.T) {
+			c, h, srv, _, second, third := threeEpochs(t, utbtest.Partition)
+			_, _, err := h.Ingest(t.Context(), [][]byte{second, third})
+			require.NoError(t, err)
+			h.NoteSeen(4)
+			var out bytes.Buffer
+			c.logger = &logger.Logger{Logger: slog.New(slog.NewJSONHandler(&out, nil))}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			peers := c.utbPeers()
+			c.trustBaseFetcher = pollFetcher{Fetcher: &utbtest.Fetcher{Srv: srv}, peer: peers[len(peers)-1], fault: fault, cancel: cancel}
+			_, err = (utbIntake{c}).AdmitNext(ctx)
+			feedErr, at, ok := h.FeedStatus()
+			switch fault {
+			case "offline":
+				require.ErrorIs(t, err, ErrNextEpochNotFetched)
+				require.NoError(t, feedErr)
+				require.False(t, at.IsZero() || ok.IsZero())
+				require.Zero(t, h.Seen())
+				require.NotContains(t, out.String(), `"level":"WARN"`)
+			case "cancelled":
+				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, at.IsZero())
+				require.EqualValues(t, 4, h.Seen())
+				require.NotContains(t, out.String(), `"level":"WARN"`)
+			default:
+				require.Error(t, feedErr)
+				require.EqualValues(t, 4, h.Seen())
+				require.Contains(t, out.String(), `"level":"WARN"`)
+			}
+		})
+	}
 }
 
 // A quiet shard receives no attachments: the poll alone wakes the one catch-up worker, which fetches from the held tip.

@@ -1,6 +1,7 @@
 package bft
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -87,14 +88,29 @@ func (i utbIntake) Head(context.Context) (uint64, error) { return i.c.utbTip(), 
 // AdmitNext fetches the entry after the held tip from the roots (newest held committee first), authenticated by the store from the tip.
 func (i utbIntake) AdmitNext(ctx context.Context) (uint64, error) {
 	c := i.c
-	next := c.utbTip() + 1
+	held, id := c.utb.Tip()
+	next := held + 1
 	fetcher, peers := c.utbFetcher(), c.utbPeers()
 	if fetcher == nil || len(peers) == 0 {
 		return 0, fmt.Errorf("%w: no peer to ask", ErrNextEpochNotFetched)
 	}
 	c.logger.WithContext(ctx).Info("trust-base catch-up started", "from", next, "peers", len(peers))
-	added, err := c.utb.CatchUp(ctx, &loggingFetcher{f: fetcher, c: c}, peers, &next)
+	pages := &loggingFetcher{f: fetcher, c: c, held: held, id: id}
+	added, err := c.utb.CatchUp(ctx, pages, peers, &next)
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+		return 0, context.Canceled
+	}
 	tip := c.utbTip()
+	// Sync requires unanimity at the tip. Readiness only needs one matching
+	// answer, provided no peer reported a different history or a missing entry.
+	if pages.conflict != nil {
+		err = errors.Join(err, pages.conflict)
+	} else if tip < next && pages.offered && err == nil {
+		err = fmt.Errorf("a root offered epoch %d but no entry was admitted", next)
+	} else if tip < next && pages.current && !pages.offered &&
+		(errors.Is(err, gettrustbase.ErrNoPeer) || errors.Is(err, context.DeadlineExceeded)) {
+		err = nil
+	}
 	c.utb.NoteFeed(err)
 	if err != nil {
 		c.logger.WithContext(ctx).Warn("trust-base catch-up finished", "added", added, "tip", tip, "error", err.Error())
@@ -217,15 +233,37 @@ func (c *BFTClientImpl) withNewestCommittee(ids peer.IDSlice, epoch uint64, pick
 
 // loggingFetcher records every GetTrustBase page: which root served what.
 type loggingFetcher struct {
-	f gettrustbase.Fetcher
-	c *BFTClientImpl
+	f        gettrustbase.Fetcher
+	c        *BFTClientImpl
+	held     uint64
+	id       [types.TrustBaseV2IDLen]byte
+	current  bool
+	offered  bool
+	conflict error
 }
 
 func (l *loggingFetcher) Page(ctx context.Context, id peer.ID, req *gettrustbase.Request) (*types.TrustBaseResponse, [][]byte, error) {
 	resp, entries, err := l.f.Page(ctx, id, req)
 	if err != nil {
-		l.c.logger.WithContext(ctx).Warn("trust-base catch-up page failed", "peer", id.String(), "from", req.FromEpoch, "error", err.Error())
+		if errors.Is(err, types.ErrTrustBaseResponse) || errors.Is(err, types.ErrTrustBaseResponseEncoding) {
+			l.conflict = err
+		}
+		l.c.logger.WithContext(ctx).Debug("trust-base catch-up page failed", "peer", id.String(), "from", req.FromEpoch, "error", err.Error())
 		return resp, entries, err
+	}
+	switch {
+	case resp.Network != req.Network || resp.Status == types.TrustBaseStatusHistoryMismatch || resp.Status == types.TrustBaseStatusWrongNetwork:
+		l.conflict = fmt.Errorf("root %s reported a different trust-base history", id)
+	case resp.Status == types.TrustBaseStatusNotYetAvailable && resp.EffectiveEnd >= req.FromEpoch:
+		l.conflict = fmt.Errorf("root %s reports a gap at epoch %d", id, req.FromEpoch)
+	case resp.Status == types.TrustBaseStatusNotYetAvailable && resp.EffectiveEnd == l.held:
+		if resp.FromEpoch != req.FromEpoch || !bytes.Equal(resp.EndEntryID, l.id[:]) {
+			l.conflict = fmt.Errorf("root %s disagrees with the held trust-base tip at epoch %d", id, l.held)
+		} else {
+			l.current = true
+		}
+	case resp.Status == types.TrustBaseStatusOK:
+		l.offered = true
 	}
 	next := uint64(0)
 	if resp.NextEpoch != nil {
