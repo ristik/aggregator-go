@@ -731,8 +731,9 @@ func (f *shardConfFollower) restoreKnown(path string) {
 		if pdr == nil || pdr.NetworkID != f.network || pdr.PartitionID != f.partition || pdr.PartitionTypeID != f.latest.PartitionTypeID {
 			continue
 		}
-		// Local changes require the authenticated checkpoint or a fresh lookup.
-		if pdr.ShardID.Equal(f.ours) {
+		// A cached local change must still extend the configured shard.
+		// A later checkpoint is checked separately against its certificate.
+		if pdr.ShardID.Equal(f.ours) && pdr.Verify(f.latest) != nil {
 			continue
 		}
 		h, err := pdr.Hash(crypto.SHA256)
