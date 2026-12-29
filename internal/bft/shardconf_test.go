@@ -399,6 +399,26 @@ func TestMissingPredecessorCannotAdvanceTheShard(t *testing.T) {
 	require.Equal(t, f.h0, f.c.authn.currentConfHash())
 }
 
+func TestStartupFileOneEpochAheadAcceptsOnlyItsPredecessor(t *testing.T) {
+	f := newFollowFixture(t)
+	f.c.conf.ShardConf = f.pdr1
+	f.c.authn.withShardConfHash(f.h1)
+	f.c.setShardConfSource(f.srv, false)
+	live := f.cert(t, f.h0)
+	require.ErrorIs(t, f.verify(live, 0), ErrShardConfPending)
+	wrong := *f.pdr0
+	wrong.EpochStart = f.pdr1.EpochStart
+	f.srv.byEpoch[types.ShardID{}.Key()][0] = &wrong
+	require.ErrorIs(t, f.verify(f.cert(t, confHashOf(t, &wrong)), 0), ErrShardConfPending)
+	f.resolve()
+	require.False(t, f.c.follow.isKnown(wrong.ShardID, confHashOf(t, &wrong)))
+	f.srv.byEpoch[types.ShardID{}.Key()][0] = f.pdr0
+	f.c.follow.now = func() time.Time { return time.Now().Add(time.Minute) }
+	f.resolve()
+	require.NoError(t, f.verify(live))
+	require.NoError(t, f.verify(f.cert(t, f.h1)))
+}
+
 func TestWithoutASourceTheClientKeepsItsStartupConfiguration(t *testing.T) {
 	f := newFollowFixture(t)
 	f.c.authn.withShardConfHash(f.h0) // no follower

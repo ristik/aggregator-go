@@ -82,6 +82,7 @@ type shardConfFollower struct {
 	network   types.NetworkID
 	partition types.PartitionID
 	ours      types.ShardID
+	start     *types.PartitionDescriptionRecord
 	now       func() time.Time
 
 	mu          sync.Mutex
@@ -117,7 +118,7 @@ type checkpointJob struct {
 func newShardConfFollower(source ShardConfSource, start *types.PartitionDescriptionRecord, startHash []byte) *shardConfFollower {
 	f := &shardConfFollower{source: source, network: start.NetworkID, partition: start.PartitionID, ours: start.ShardID, now: time.Now,
 		known: map[string]map[string]*types.PartitionDescriptionRecord{}, pending: map[string]*lookup{}, needed: map[string][]byte{},
-		wake: make(chan struct{}, 1), latest: start}
+		wake: make(chan struct{}, 1), start: start, latest: start}
 	f.add(start.ShardID, startHash, start)
 	return f
 }
@@ -411,7 +412,8 @@ func (f *shardConfFollower) validSuccessor(ctx context.Context, next *types.Part
 	if prev == nil {
 		// A sibling can first appear in a view after its own change.
 		if next.ShardID.Equal(f.ours) {
-			return false
+			// The operator may have installed the next file before its activation.
+			return f.start.Verify(next) == nil
 		}
 		if next.Epoch == 0 {
 			return true
