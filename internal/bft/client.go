@@ -1352,7 +1352,13 @@ func (c *BFTClientImpl) activateProofConfig(ctx context.Context, uc *types.Unici
 		pdr = c.follow.known[c.follow.ours.Key()][string(uc.ShardConfHash)]
 		c.follow.mu.Unlock()
 	}
-	if pdr == nil || pdr.Epoch != tr.Epoch || pdr.Epoch < current.Epoch {
+	if pdr == nil || pdr.Epoch != tr.Epoch {
+		return fmt.Errorf("%w: no current authenticated configuration for shard %s epoch %d", ErrShardConfPending, c.shardID, tr.Epoch)
+	}
+	// The installed file can be one epoch ahead. The follower has verified
+	// its predecessor against that file. Only the first live seal can select it.
+	if pdr.Epoch < current.Epoch && (c.follow == nil || current != c.follow.start ||
+		c.nextExpectedRound.Load() != 0 || current.Epoch-pdr.Epoch != 1) {
 		return fmt.Errorf("%w: no current authenticated configuration for shard %s epoch %d", ErrShardConfPending, c.shardID, tr.Epoch)
 	}
 	if pdr != current && pdr.Epoch == current.Epoch {
