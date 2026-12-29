@@ -17,6 +17,9 @@ import (
 	tnoop "go.opentelemetry.io/otel/trace/noop"
 )
 
+// Match the Core shard network's proposal rate. Core supplies the round cap.
+const certificationMinRate = 128 << 10
+
 // MaxCertificationResponseFrame bounds the CBOR payload of a legacy (V1) certification response,
 // checked against the declared length before anything is allocated or decoded. A valid response
 // is a certificate with one signature per root node: a few KiB.
@@ -82,6 +85,8 @@ func NewLibP2PNetwork(ctx context.Context, peer *network.Peer, logger *logger.Lo
 		{
 			ProtocolID: network.ProtocolBlockCertification,
 			Timeout:    opts.BlockCertificationTimeout,
+			MinRate:    certificationMinRate,
+			MaxTime:    func() time.Duration { return network.DefaultShardNetworkOptions.BlockCertificationMaxTime },
 			MsgType:    certification.BlockCertificationRequest{},
 		},
 		{
