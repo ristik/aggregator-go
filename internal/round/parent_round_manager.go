@@ -131,7 +131,9 @@ func NewParentRoundManager(
 	// Create BFT client (same logic as regular RoundManager)
 	if cfg.BFT.Enabled {
 		var err error
-		prm.bftClient, err = bft.NewBFTClient(ctx, &cfg.BFT, prm, trustBaseProvider, luc, logger, eventBus)
+		parentConf := cfg.BFT
+		parentConf.LegacyParent = true
+		prm.bftClient, err = bft.NewBFTClient(ctx, &parentConf, prm, trustBaseProvider, luc, logger, eventBus)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create BFT client: %w", err)
 		}

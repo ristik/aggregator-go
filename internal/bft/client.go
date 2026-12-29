@@ -79,6 +79,8 @@ type (
 		nextExpectedRound atomic.Uint64
 		// Track the next epoch expected by root chain technical record
 		nextExpectedEpoch atomic.Uint64
+		// Published only after authentication and sequence checks.
+		proofConfig atomic.Pointer[types.PartitionDescriptionRecord]
 		// Track the root round number to detect repeat UCs
 		lastRootRound atomic.Uint64
 		// Mutex to ensure sequential UC processing
@@ -224,6 +226,15 @@ func NewBFTClient(
 		// the shard's configuration changes live (validator-registry kinds 6 and 8): successors are fetched from the root and checked against
 		// the hash its seal committed to
 		bftClient.SetShardConfSource(rest.NewBFTRestClient(conf.RPCAddress))
+	}
+	pdr := conf.ShardConf
+	source := "configuration"
+	if bftClient.follow != nil && bftClient.follow.latest != pdr {
+		pdr = bftClient.follow.latest
+		source = "checkpoint"
+	}
+	if err := bftClient.setProofConfig(pdr, source); err != nil {
+		return nil, err
 	}
 	bftClient.status.Store(idle)
 	bftClient.luc.Store(luc)
@@ -775,7 +786,10 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 		return fmt.Errorf("failed to check repeat UC: %w", err)
 	}
 	c.noteAuthenticated(ctx, uc)
-	c.publishConf(uc) // accepted sequence progress: the configuration this certificate commits to is the live one
+	if err := c.activateProofConfig(ctx, uc, tr); err != nil {
+		return err
+	}
+	c.publishConf(uc)
 	if isRepeat {
 		c.logger.WithContext(ctx).Warn("Received repeat UC - root chain timed out waiting for certification",
 			"partitionRound", uc.GetRoundNumber(),
@@ -1297,6 +1311,60 @@ func (c *BFTClientImpl) followTopology() {
 	if t, ok := c.proofTopology.(*proofmaterial.StaticTopology); ok && c.follow != nil {
 		t.SetKnown(c.follow.isKnown)
 	}
+}
+
+// ProofMode is pinned to the shard epoch that authorizes a proposal.
+type ProofMode struct {
+	Enabled bool
+	Epoch   uint64
+}
+
+func (c *BFTClientImpl) ProofMode() ProofMode {
+	pdr := c.proofConfig.Load()
+	if pdr == nil {
+		return ProofMode{}
+	}
+	enabled, _ := c.conf.ConsistencyProofs(pdr) // validated before publication
+	return ProofMode{Enabled: enabled, Epoch: pdr.Epoch}
+}
+
+func (c *BFTClientImpl) setProofConfig(pdr *types.PartitionDescriptionRecord, source string) error {
+	enabled, err := c.conf.ConsistencyProofs(pdr)
+	if err != nil {
+		return err
+	}
+	if enabled && pdr.PartitionParams["proof_type"] != "aggregator_rsmt_v1" {
+		source = "local test override"
+	}
+	c.proofConfig.Store(pdr)
+	c.logger.Info("Consistency proofs", "enabled", enabled, "source", source, "epoch", pdr.Epoch)
+	return nil
+}
+
+func (c *BFTClientImpl) activateProofConfig(ctx context.Context, uc *types.UnicityCertificate, tr *certification.TechnicalRecord) error {
+	current := c.proofConfig.Load()
+	if current == nil {
+		return nil
+	}
+	pdr := current
+	if c.follow != nil {
+		c.follow.mu.Lock()
+		pdr = c.follow.known[c.follow.ours.Key()][string(uc.ShardConfHash)]
+		c.follow.mu.Unlock()
+	}
+	if pdr == nil || pdr.Epoch != tr.Epoch || pdr.Epoch < current.Epoch {
+		return fmt.Errorf("%w: no current authenticated configuration for shard %s epoch %d", ErrShardConfPending, c.shardID, tr.Epoch)
+	}
+	if pdr != current && pdr.Epoch == current.Epoch {
+		return fmt.Errorf("%w: conflicting shard configuration at epoch %d", ErrInvalidUCSequence, tr.Epoch)
+	}
+	if pdr != current {
+		if err := c.setProofConfig(pdr, "certificate"); err != nil {
+			c.publishFatalError(ctx, err)
+			return err
+		}
+	}
+	return nil
 }
 
 // publishConf makes the configuration an accepted certificate commits to the live configuration (and persists it).

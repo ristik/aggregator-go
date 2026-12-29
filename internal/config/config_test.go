@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	bfttypes "github.com/unicitynetwork/bft-go-base/types"
 )
 
@@ -772,4 +773,30 @@ func TestTheBFTStubNeedsAnExplicitOptIn(t *testing.T) {
 			t.Fatal("BFT.AllowStub = false, want true")
 		}
 	})
+}
+
+func TestConsistencyProofMode(t *testing.T) {
+	cfg := BFTConfig{}
+	pdr := testShardConf(2, 200)
+	for _, proofType := range []string{"", "none", "aggregator_rsmt_v1", "exec"} {
+		pdr.PartitionParams = map[string]string{"proof_type": proofType}
+		for _, force := range []bool{false, true} {
+			cfg.ForceConsistencyProofs = force
+			enabled, err := cfg.ConsistencyProofs(pdr)
+			if proofType == "exec" {
+				require.ErrorContains(t, err, "epoch 2: unsupported proof_type")
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, force || proofType == "aggregator_rsmt_v1", enabled)
+		}
+	}
+	for _, mode := range []ShardingMode{ShardingModeParent, ShardingModeChild} {
+		c := validTestConfig()
+		c.Sharding.Mode = mode
+		c.Sharding.Child = ChildConfig{ParentRpcAddr: "localhost", ShardID: 2, ParentPollTimeout: time.Second, ParentPollInterval: time.Second}
+		c.BFT.ShardConf = nil
+		c.BFT.ForceConsistencyProofs = true
+		require.ErrorContains(t, c.Validate(), "consistency proofs")
+	}
 }

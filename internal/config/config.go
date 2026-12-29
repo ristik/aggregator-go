@@ -370,10 +370,13 @@ func (c ChildConfig) Validate() error {
 }
 
 type BFTConfig struct {
-	Enabled    bool                              `mapstructure:"enabled"`
-	KeyConf    *cmdbft.KeyConf                   `mapstructure:"key_conf"`
-	ShardConf  *types.PartitionDescriptionRecord `mapstructure:"shard_conf"`
-	TrustBases []types.RootTrustBaseV1           `mapstructure:"trust_bases"`
+	// ForceConsistencyProofs is for testing against a shard that does not require proofs.
+	ForceConsistencyProofs bool                              `mapstructure:"force_consistency_proofs"`
+	LegacyParent           bool                              `mapstructure:"-"`
+	Enabled                bool                              `mapstructure:"enabled"`
+	KeyConf                *cmdbft.KeyConf                   `mapstructure:"key_conf"`
+	ShardConf              *types.PartitionDescriptionRecord `mapstructure:"shard_conf"`
+	TrustBases             []types.RootTrustBaseV1           `mapstructure:"trust_bases"`
 
 	// ConsolidationShards is an OPTIONAL independently pinned topology (every shard with its
 	// admitted configuration hash) which partition view sidecars must additionally match.
@@ -412,6 +415,25 @@ type ConsolidationShard struct {
 	Follow     bool          `json:"follow,omitempty"`
 	ShardID    types.ShardID `json:"shardId"`
 	ConfigHash string        `json:"configHash"` // hex SHA-256 of the shard's PartitionDescriptionRecord
+}
+
+// ConsistencyProofs selects the proof required by this shard configuration.
+func (c *BFTConfig) ConsistencyProofs(pdr *types.PartitionDescriptionRecord) (bool, error) {
+	enabled := c.ForceConsistencyProofs
+	if pdr != nil {
+		switch proofType := pdr.PartitionParams["proof_type"]; proofType {
+		case "", "none":
+		case "aggregator_rsmt_v1":
+			enabled = true
+		default:
+			return false, fmt.Errorf("partition %s shard %s epoch %d: unsupported proof_type %q",
+				pdr.PartitionID, pdr.ShardID, pdr.Epoch, proofType)
+		}
+	}
+	if enabled && c.LegacyParent {
+		return false, errors.New("consistency proofs are unavailable in parent mode")
+	}
+	return enabled, nil
 }
 
 func (c *BFTConfig) Validate() error {
@@ -579,6 +601,7 @@ func Load() (*Config, error) {
 
 	config.BFT = BFTConfig{
 		Enabled:                    getEnvBoolOrDefault("BFT_ENABLED", true),
+		ForceConsistencyProofs:     getEnvBoolOrDefault("BFT_FORCE_CONSISTENCY_PROOFS", false),
 		AllowStub:                  getEnvBoolOrDefault("BFT_ALLOW_STUB", false),
 		Address:                    getEnvOrDefault("BFT_ADDRESS", "/ip4/0.0.0.0/tcp/9000"),
 		RPCAddress:                 strings.TrimSpace(os.Getenv("BFT_RPC_ADDRESS")),
@@ -804,6 +827,16 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid sharding configuration: %w", err)
 	}
 
+	enabled, err := c.BFT.ConsistencyProofs(c.BFT.ShardConf)
+	if err != nil {
+		return err
+	}
+	if enabled && (c.Sharding.Mode.IsParent() || c.Sharding.Mode.IsChild()) {
+		return fmt.Errorf("consistency proofs are unavailable in %s mode", c.Sharding.Mode)
+	}
+	if enabled && !c.BFT.Enabled {
+		return errors.New("consistency proofs require BFT_ENABLED=true")
+	}
 	if err := c.BFT.Validate(); err != nil {
 		return err
 	}

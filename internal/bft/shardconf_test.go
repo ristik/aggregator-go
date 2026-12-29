@@ -1310,3 +1310,25 @@ func TestASourceInstalledThroughTheSetterStartsTheWorker(t *testing.T) {
 		t.Fatal("no worker ran for a source installed through the setter")
 	}
 }
+
+func TestConsistencyProofActivation(t *testing.T) {
+	f := newFollowFixture(t)
+	require.NoError(t, f.c.setProofConfig(f.pdr0, "configuration"))
+	f.pdr1.PartitionParams = map[string]string{"proof_type": "aggregator_rsmt_v1"}
+	f.pdr2.PartitionParams = map[string]string{"proof_type": "none"}
+	for _, pdr := range []*types.PartitionDescriptionRecord{f.pdr1, f.pdr2} {
+		uc := f.cert(t, confHashOf(t, pdr))
+		tr := &certification.TechnicalRecord{Epoch: pdr.Epoch, Round: pdr.EpochStart}
+		before := f.c.ProofMode()
+		require.ErrorIs(t, f.verify(uc, tr.Epoch), ErrShardConfPending)
+		require.ErrorIs(t, f.c.activateProofConfig(t.Context(), uc, tr), ErrShardConfPending)
+		f.resolve()
+		require.NoError(t, f.verify(uc, tr.Epoch))
+		require.Equal(t, before, f.c.ProofMode())
+		require.NoError(t, f.c.activateProofConfig(t.Context(), uc, tr))
+		f.c.publishConf(uc)
+		require.Equal(t, ProofMode{Epoch: pdr.Epoch, Enabled: pdr == f.pdr1}, f.c.ProofMode())
+	}
+	require.ErrorIs(t, f.c.activateProofConfig(t.Context(), f.cert(t, f.h0), &certification.TechnicalRecord{}), ErrShardConfPending)
+	require.Equal(t, ProofMode{Epoch: 2}, f.c.ProofMode())
+}
