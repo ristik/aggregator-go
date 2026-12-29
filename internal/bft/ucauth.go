@@ -12,7 +12,7 @@ import (
 
 	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
 
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
 	"github.com/unicitynetwork/bft-go-base/types"
 
 	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial"

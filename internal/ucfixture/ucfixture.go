@@ -25,9 +25,9 @@ import (
 	"math"
 	"slices"
 
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
-	"github.com/unicitynetwork/bft-core/rootchain/consensus/storage"
-	rctypes "github.com/unicitynetwork/bft-core/rootchain/consensus/types"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/rootchain/consensus/storage"
+	rctypes "github.com/unicitynetwork/bft-core/core/rootchain/consensus/types"
 	abcrypto "github.com/unicitynetwork/bft-go-base/crypto"
 	"github.com/unicitynetwork/bft-go-base/types"
 )
@@ -308,7 +308,7 @@ func (p *Producer) Next(spec BlockSpec) (*Block, error) {
 		}
 		payload.Requests = append(payload.Requests, req)
 	}
-	verifier := verifierFunc(func(round, _ uint64, ch *rctypes.IRChangeReq) (*types.InputRecord, error) {
+	verifier := verifierFunc(func(_ uint64, _ *storage.ShardInfo, ch *rctypes.IRChangeReq) (*types.InputRecord, error) {
 		if len(ch.Requests) > 0 {
 			return ch.Requests[0].InputRecord, nil
 		}
@@ -343,7 +343,7 @@ func (p *Producer) commit(b *storage.ExecutedBlock, timestamp uint64, signers []
 		LedgerCommitInfo: &types.UnicitySeal{Version: 1, NetworkID: seal.NetworkID, RootChainRoundNumber: seal.RootChainRoundNumber, Epoch: seal.Epoch, Timestamp: seal.Timestamp, PreviousHash: seal.PreviousHash, Hash: seal.Hash},
 		Signatures:       seal.Signatures,
 	}
-	crs, err := b.GenerateCertificates(qc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	crs, err := b.GenerateCertificates(qc, b.ShardState.Changed, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		return nil, fmt.Errorf("generating certificates: %w", err)
 	}
@@ -478,8 +478,8 @@ func (o orchestration) ShardConfigs(uint64) (map[types.PartitionShardID]*types.P
 	return o.configs, nil
 }
 
-type verifierFunc func(round, parentRound uint64, ch *rctypes.IRChangeReq) (*types.InputRecord, error)
+type verifierFunc func(round uint64, parent *storage.ShardInfo, ch *rctypes.IRChangeReq) (*types.InputRecord, error)
 
-func (f verifierFunc) VerifyIRChangeReq(round, parentRound uint64, ch *rctypes.IRChangeReq) (*types.InputRecord, error) {
-	return f(round, parentRound, ch)
+func (f verifierFunc) VerifyIRChangeReq(round uint64, parent *storage.ShardInfo, ch *rctypes.IRChangeReq) (*types.InputRecord, error) {
+	return f(round, parent, ch)
 }
