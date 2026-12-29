@@ -19,3 +19,13 @@ func TestConsistencyDisk(t *testing.T) {
 		return b
 	})
 }
+
+func BenchmarkConsistencyDisk(b *testing.B) {
+	benchmarkConsistency(b, func(b *testing.B) Backend {
+		store, err := rocksstore.Open(b.TempDir(), rocksstore.Options{DisableWAL: true, NoSyncWrites: true})
+		require.NoError(b, err)
+		tree, err := NewDiskBackend(store, diskBackendTestOptions())
+		require.NoError(b, err)
+		return tree
+	})
+}
