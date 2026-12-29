@@ -1035,7 +1035,7 @@ func (s *RecoveryTestSuite) Test17b_RestoreWithoutNodesRejectsNonEmptyHistory() 
 
 	rm := s.newMemoryRoundManager(state.NewSyncStateTracker())
 	restored, err := rm.restoreSmtFromStorage(s.ctx)
-	require.ErrorContains(t, err, "root hash mismatch")
+	require.ErrorContains(t, err, "does not match latest block root hash")
 	require.Nil(t, restored)
 
 	_, blockNumber, err := rm.CommittedRoot(s.ctx)
