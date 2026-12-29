@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/unicitynetwork/aggregator-go/internal/bft"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
 	"github.com/unicitynetwork/aggregator-go/internal/metrics"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
@@ -17,6 +18,7 @@ import (
 )
 
 type preCollectionResult struct {
+	proof         bft.ConsistencyProof
 	snapshot      smtbackend.Snapshot
 	commitments   []*models.CertificationRequest
 	leaves        []smtbackend.LeafInput
@@ -26,6 +28,7 @@ type preCollectionResult struct {
 }
 
 type advanceRequest struct {
+	mode bft.ProofMode
 	// referenceTime is the round the collected commitments are being handed to.
 	// Leaves are materialised only here, because the leaf value binds it.
 	referenceTime uint64
@@ -51,6 +54,7 @@ type precollectorPrepareStats struct {
 }
 
 type precollectorPrepareOutcome struct {
+	tail         []*models.CertificationRequest
 	result       *preCollectionResult
 	nextSnapshot smtbackend.Snapshot
 	stats        precollectorPrepareStats
@@ -58,6 +62,8 @@ type precollectorPrepareOutcome struct {
 }
 
 type childPrecollector struct {
+	manager          *RoundManager
+	initial          []*models.CertificationRequest
 	commitmentStream <-chan *models.CertificationRequest
 	resolveDropped   func(context.Context, []commitmentDrop)
 	logger           *logger.Logger
@@ -115,7 +121,11 @@ func (cp *childPrecollector) Start(ctx context.Context, snapshot smtbackend.Snap
 // AdvanceRound returns the current round's collected data and internally chains
 // a new collection from the current snapshot before returning.
 func (cp *childPrecollector) AdvanceRound(referenceTime uint64) (*preCollectionResult, error) {
-	req := advanceRequest{referenceTime: referenceTime, resultCh: make(chan advanceResponse, 1)}
+	return cp.advance(referenceTime, bft.ProofMode{})
+}
+
+func (cp *childPrecollector) advance(referenceTime uint64, mode bft.ProofMode) (*preCollectionResult, error) {
+	req := advanceRequest{mode: mode, referenceTime: referenceTime, resultCh: make(chan advanceResponse, 1)}
 	select {
 	case cp.advanceCh <- req:
 	case <-cp.doneCh:
@@ -147,7 +157,8 @@ func (cp *childPrecollector) Stop() {
 func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapshot) {
 	defer close(cp.doneCh)
 
-	commitments := make([]*models.CertificationRequest, 0)
+	commitments := cp.initial
+	cp.initial = nil
 
 	defer func() {
 		if snapshot != nil {
@@ -156,7 +167,7 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 	}()
 
 	prepareRound := func(
-		snapshot smtbackend.Snapshot,
+		mode bft.ProofMode,
 		blockNumber *api.BigInt,
 		proposalID string,
 		rawCommitments []*models.CertificationRequest,
@@ -184,6 +195,19 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 			}
 		}
 
+		proof := bft.ConsistencyProof{Mode: mode}
+		if mode.Enabled {
+			round := &Round{
+				Number: blockNumber, ReferenceTime: referenceTime, Snapshot: snapshot,
+				Commitments: rawCommitments, PendingCommitments: added, PendingLeaves: addedLeaves, proof: proof,
+			}
+			outcome.tail, drops, outcome.err = cp.manager.prepareProof(ctx, round, drops)
+			snapshot = round.Snapshot
+			if outcome.err != nil {
+				return outcome
+			}
+			added, addedLeaves, proof = round.PendingCommitments, round.PendingLeaves, round.proof
+		}
 		stageDone := make(chan error, 1)
 		if len(added) > 0 && cp.stageProposed != nil && blockNumber != nil {
 			outcome.stats.stageCalls = 1
@@ -226,6 +250,7 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 		}
 
 		outcome.result = &preCollectionResult{
+			proof:         proof,
 			snapshot:      snapshot,
 			commitments:   added,
 			leaves:        addedLeaves,
@@ -238,8 +263,8 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 		return outcome
 	}
 
-	prepareSynchronously := func(referenceTime uint64) (precollectorPrepareOutcome, error) {
-		outcome := prepareRound(snapshot, cloneBigInt(cp.blockNumber), cp.proposalID, commitments, referenceTime)
+	prepareSynchronously := func(mode bft.ProofMode, referenceTime uint64) (precollectorPrepareOutcome, error) {
+		outcome := prepareRound(mode, cloneBigInt(cp.blockNumber), cp.proposalID, commitments, referenceTime)
 		if outcome.err != nil {
 			return outcome, outcome.err
 		}
@@ -278,7 +303,7 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 		case req := <-cp.advanceCh:
 			advanceStart := time.Now()
 			pendingAtAdvance := len(commitments)
-			outcome, err := prepareSynchronously(req.referenceTime)
+			outcome, err := prepareSynchronously(req.mode, req.referenceTime)
 			if err != nil {
 				cp.setStopErr(err)
 				req.resultCh <- advanceResponse{err: err}
@@ -304,7 +329,7 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 			snapshot = outcome.nextSnapshot
 			cp.blockNumber = incrementBigInt(cp.blockNumber)
 			cp.proposalID = uuid.NewString()
-			commitments = make([]*models.CertificationRequest, 0)
+			commitments = outcome.tail
 			req.resultCh <- advanceResponse{result: result}
 
 		case <-cp.stopCh:

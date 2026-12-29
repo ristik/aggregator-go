@@ -9,10 +9,10 @@
 // the expected outcomes come from the public reference library
 // (pkg/consolidation). Nothing is random or time dependent.
 //
-// Regenerate deliberately (the optional subset is copied verbatim into bft-core):
+// Write new output into a new version directory.
 //
-//	UC_FIXTURE_AGGREGATOR_COMMIT=$(git rev-parse HEAD) go run ./cmd/gen-uc-consolidation-fixtures -out testdata/uc-consolidation/v1 \
-//	    [-producer-subset ../bft-core/rootchain/consensus/storage/testdata/uc-consolidation/v1]
+//	UC_FIXTURE_AGGREGATOR_COMMIT=$(git rev-parse HEAD) go run ./cmd/gen-uc-consolidation-fixtures -out testdata/uc-consolidation/v2 \
+//	    [-producer-subset ../bft-core/rootchain/consensus/storage/testdata/uc-consolidation/v2]
 package main
 
 import (
@@ -37,19 +37,19 @@ import (
 )
 
 func main() {
-	out := flag.String("out", "testdata/uc-consolidation/v1", "output directory (must not contain stale files)")
+	out := flag.String("out", "", "Write new output into a new version directory.")
 	subset := flag.String("producer-subset", "", "also write the producer subset (for bft-core) to this directory")
 	flag.Parse()
+	if *out == "" {
+		flag.Usage()
+		os.Exit(2)
+	}
 	files, err := generate(os.Getenv("UC_FIXTURE_AGGREGATOR_COMMIT"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-	if err := os.RemoveAll(*out); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
-	}
-	if err := files.WriteDir(*out); err != nil {
+	if err := files.WriteNewDir(*out); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -57,10 +57,7 @@ func main() {
 	if *subset != "" {
 		sub, err := producerSubset(files)
 		if err == nil {
-			err = os.RemoveAll(*subset)
-		}
-		if err == nil {
-			err = sub.WriteDir(*subset)
+			err = sub.WriteNewDir(*subset)
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
@@ -218,7 +215,7 @@ func buildManifest(files consolidationcorpus.Files, cases []manifestCase, aggreg
 	m := manifest{
 		Corpus: "uc-consolidation", Version: consolidationcorpus.Version,
 		Generator: manifestGenerator{
-			Command:   "UC_FIXTURE_AGGREGATOR_COMMIT=$(git rev-parse HEAD) go run ./cmd/gen-uc-consolidation-fixtures -out testdata/uc-consolidation/v1",
+			Command:   "UC_FIXTURE_AGGREGATOR_COMMIT=$(git rev-parse HEAD) go run ./cmd/gen-uc-consolidation-fixtures -out <new-version-directory>",
 			Toolchain: runtime.Version(), Commits: commits, Modules: mods,
 		},
 		Limits: map[string]uint64{

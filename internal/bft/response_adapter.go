@@ -1,8 +1,8 @@
 package bft
 
 import (
-	"github.com/unicitynetwork/bft-core/network"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
 )
 
 // The combined certification response carries, besides the operational response and the optional partition view, the signed trust-base entries the root

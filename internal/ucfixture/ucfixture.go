@@ -24,10 +24,11 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"time"
 
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
-	"github.com/unicitynetwork/bft-core/rootchain/consensus/storage"
-	rctypes "github.com/unicitynetwork/bft-core/rootchain/consensus/types"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/rootchain/consensus/storage"
+	rctypes "github.com/unicitynetwork/bft-core/core/rootchain/consensus/types"
 	abcrypto "github.com/unicitynetwork/bft-go-base/crypto"
 	"github.com/unicitynetwork/bft-go-base/types"
 )
@@ -284,6 +285,16 @@ func (p *Producer) Next(spec BlockSpec) (*Block, error) {
 		if c.Timeout {
 			req.CertReason = rctypes.T2Timeout
 			repeat[k] = si.IR.NewRepeatIR()
+			// Core checks T2 at the parent's timestamp. Model the elapsed
+			// interval for this execution without adding a fixture round.
+			seconds := uint64((sh.Config.T2Timeout-1)/time.Second) + 1
+			if !si.Reference.T2TimeElapsed(prevTimestamp, sh.Config.T2Timeout) {
+				if prevTimestamp < seconds {
+					return nil, errors.New("parent timestamp is too early for a timeout")
+				}
+				defer func(original uint64) { si.Reference.Time = original }(si.Reference.Time)
+				si.Reference.Time = prevTimestamp - seconds
+			}
 		} else {
 			if len(c.Hash) != sha256.Size {
 				return nil, errors.New("state hash must be 32 bytes")
@@ -308,7 +319,7 @@ func (p *Producer) Next(spec BlockSpec) (*Block, error) {
 		}
 		payload.Requests = append(payload.Requests, req)
 	}
-	verifier := verifierFunc(func(round, _ uint64, ch *rctypes.IRChangeReq) (*types.InputRecord, error) {
+	verifier := verifierFunc(func(_ uint64, _ *storage.ShardInfo, ch *rctypes.IRChangeReq) (*types.InputRecord, error) {
 		if len(ch.Requests) > 0 {
 			return ch.Requests[0].InputRecord, nil
 		}
@@ -343,7 +354,7 @@ func (p *Producer) commit(b *storage.ExecutedBlock, timestamp uint64, signers []
 		LedgerCommitInfo: &types.UnicitySeal{Version: 1, NetworkID: seal.NetworkID, RootChainRoundNumber: seal.RootChainRoundNumber, Epoch: seal.Epoch, Timestamp: seal.Timestamp, PreviousHash: seal.PreviousHash, Hash: seal.Hash},
 		Signatures:       seal.Signatures,
 	}
-	crs, err := b.GenerateCertificates(qc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	crs, err := b.GenerateCertificates(qc, b.ShardState.Changed, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		return nil, fmt.Errorf("generating certificates: %w", err)
 	}
@@ -409,6 +420,13 @@ func (p *Producer) commit(b *storage.ExecutedBlock, timestamp uint64, signers []
 		out.Responses = append(out.Responses, cr)
 		if out.View == nil && len(cr.PartitionView) > 0 {
 			out.View = bytes.Clone(cr.PartitionView)
+		}
+	}
+	// The fixture commits each block immediately. Carry its seal into the
+	// next execution as the certified reference for the changed shards.
+	for k := range b.ShardState.Changed {
+		b.ShardState.States[k].Reference = rctypes.ShardReference{
+			Round: seal.RootChainRoundNumber, Time: seal.Timestamp, Epoch: seal.Epoch,
 		}
 	}
 	p.cur, p.seal = b, seal
@@ -478,8 +496,8 @@ func (o orchestration) ShardConfigs(uint64) (map[types.PartitionShardID]*types.P
 	return o.configs, nil
 }
 
-type verifierFunc func(round, parentRound uint64, ch *rctypes.IRChangeReq) (*types.InputRecord, error)
+type verifierFunc func(round uint64, parent *storage.ShardInfo, ch *rctypes.IRChangeReq) (*types.InputRecord, error)
 
-func (f verifierFunc) VerifyIRChangeReq(round, parentRound uint64, ch *rctypes.IRChangeReq) (*types.InputRecord, error) {
-	return f(round, parentRound, ch)
+func (f verifierFunc) VerifyIRChangeReq(round uint64, parent *storage.ShardInfo, ch *rctypes.IRChangeReq) (*types.InputRecord, error) {
+	return f(round, parent, ch)
 }

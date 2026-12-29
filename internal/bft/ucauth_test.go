@@ -13,7 +13,7 @@ import (
 
 	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial/prooftest"
 	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
 )
 
 func resign(t *testing.T, f *prooftest.Fixture, mod func(s *types.UnicitySeal)) *types.UnicityCertificate {

@@ -69,6 +69,36 @@ func ReadDir(dir string) (Files, error) {
 	return files, err
 }
 
+// WriteNewDir reserves a new version directory before writing any files.
+func (f Files) WriteNewDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return fmt.Errorf("use a new version directory: %w", err)
+	}
+	return f.WriteDir(dir)
+}
+
+// CheckManifest verifies the complete set of files against the declared digests.
+func (f Files) CheckManifest() error {
+	var m struct {
+		SHA256 map[string]string `json:"sha256"`
+	}
+	if err := f.Decode("manifest.json", &m); err != nil {
+		return err
+	}
+	if len(m.SHA256) != len(f)-1 {
+		return fmt.Errorf("manifest lists %d files, found %d", len(m.SHA256), len(f)-1)
+	}
+	for name, data := range f {
+		if name != "manifest.json" && m.SHA256[name] != Digest(data) {
+			return fmt.Errorf("missing or incorrect digest for %s", name)
+		}
+	}
+	return nil
+}
+
 // WriteDir writes the files below dir.
 func (f Files) WriteDir(dir string) error {
 	names := make([]string, 0, len(f))

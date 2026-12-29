@@ -8,14 +8,17 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
-	"github.com/unicitynetwork/bft-core/network"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
-	"github.com/unicitynetwork/bft-core/network/protocol/handshake"
+	"github.com/unicitynetwork/bft-core/core/network"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/handshake"
 	"go.opentelemetry.io/otel/metric"
 	mnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/trace"
 	tnoop "go.opentelemetry.io/otel/trace/noop"
 )
+
+// Match the Core shard network's proposal rate. Core supplies the round cap.
+const certificationMinRate = 128 << 10
 
 // MaxCertificationResponseFrame bounds the CBOR payload of a legacy (V1) certification response,
 // checked against the declared length before anything is allocated or decoded. A valid response
@@ -82,6 +85,8 @@ func NewLibP2PNetwork(ctx context.Context, peer *network.Peer, logger *logger.Lo
 		{
 			ProtocolID: network.ProtocolBlockCertification,
 			Timeout:    opts.BlockCertificationTimeout,
+			MinRate:    certificationMinRate,
+			MaxTime:    func() time.Duration { return network.DefaultShardNetworkOptions.BlockCertificationMaxTime },
 			MsgType:    certification.BlockCertificationRequest{},
 		},
 		{

@@ -2,18 +2,21 @@ package bft
 
 import (
 	"crypto/rand"
+	"encoding/binary"
+	"io"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/crypto"
+	p2p "github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
 	tnoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
-	"github.com/unicitynetwork/bft-core/network"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
 	"github.com/unicitynetwork/bft-go-base/types"
 )
 
@@ -67,5 +70,49 @@ func Test_BftNetwork_ReceivesV1AndV2(t *testing.T) {
 		require.NoError(t, got.IsValid())
 	case <-time.After(3 * time.Second):
 		t.Fatal("no certification response received")
+	}
+}
+
+func TestCertificationDeliveryToSlowAndBlockedPeers(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	sender, blocked, slow := newTestPeer(t), newTestPeer(t), newTestPeer(t)
+	net, err := NewLibP2PNetwork(t.Context(), sender, log, DefaultNetworkOptions)
+	require.NoError(t, err)
+	for _, receiver := range []*network.Peer{blocked, slow} {
+		sender.Network().Peerstore().AddAddrs(receiver.ID(), receiver.MultiAddresses(), peerstore.PermanentAddrTTL)
+		require.NoError(t, sender.DialDirect(t.Context(), receiver.ID()))
+	}
+
+	release := make(chan struct{})
+	defer close(release)
+	blocked.RegisterProtocolHandler(network.ProtocolBlockCertification, func(stream p2p.Stream) {
+		defer stream.Reset()
+		<-release
+	})
+	received := make(chan []byte, 1)
+	slow.RegisterProtocolHandler(network.ProtocolBlockCertification, func(stream p2p.Stream) {
+		defer stream.Close()
+		// Hold the stream's receive window closed past the small request deadline.
+		time.Sleep(2 * DefaultNetworkOptions.BlockCertificationTimeout)
+		data, err := io.ReadAll(stream)
+		if err != nil {
+			received <- nil
+			return
+		}
+		received <- data
+	})
+	req := &certification.BlockCertificationRequest{PartitionID: 7, ZkProof: make([]byte, 4<<20)}
+	require.NoError(t, net.Send(t.Context(), req, blocked.ID(), slow.ID()))
+	select {
+	case data := <-received:
+		length, offset := binary.Uvarint(data)
+		require.Positive(t, offset, "incomplete frame")
+		require.Equal(t, length, uint64(len(data)-offset))
+		var decoded certification.BlockCertificationRequest
+		require.NoError(t, types.Cbor.Unmarshal(data[offset:], &decoded))
+		require.Equal(t, req.ZkProof, decoded.ZkProof)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the slow peer did not receive the request independently")
 	}
 }

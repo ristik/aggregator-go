@@ -1155,7 +1155,7 @@ func manifest(files Files, commit string) ([]byte, error) {
 	m := map[string]any{
 		"corpus": "non-inclusion", "version": Version, "schema": "outcomes: absent_at_snapshot | included_at_snapshot (stateId + snapshot) | rejected (rejection class, no snapshot); uint64 fields are decimal strings",
 		"generator": map[string]any{
-			"command": "UC_FIXTURE_AGGREGATOR_COMMIT=<commit> go run ./cmd/gen-ni-fixtures -out testdata/non-inclusion/v2",
+			"command": "UC_FIXTURE_AGGREGATOR_COMMIT=<commit> go run ./cmd/gen-ni-fixtures -out <new-version-directory>",
 			// commit is the aggregator-go commit which CONTAINS cmd/gen-ni-fixtures and internal/nifixture as
 			// used to produce these files (not the commit which added the files)
 			"commit":  commit,

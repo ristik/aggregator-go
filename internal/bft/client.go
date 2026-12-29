@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial"
-	"github.com/unicitynetwork/bft-core/gettrustbase"
+	"github.com/unicitynetwork/bft-core/core/trustbase/query"
 	"math/big"
 	"os"
 	"slices"
@@ -19,10 +19,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/unicitynetwork/bft-core/network"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
-	"github.com/unicitynetwork/bft-core/network/protocol/handshake"
-	"github.com/unicitynetwork/bft-core/shardnode"
+	"github.com/unicitynetwork/bft-core/core/network"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/handshake"
+	"github.com/unicitynetwork/bft-core/core/shardnode"
 	cryptobft "github.com/unicitynetwork/bft-go-base/crypto"
 	"github.com/unicitynetwork/bft-go-base/types"
 
@@ -79,6 +79,8 @@ type (
 		nextExpectedRound atomic.Uint64
 		// Track the next epoch expected by root chain technical record
 		nextExpectedEpoch atomic.Uint64
+		// Published only after authentication and sequence checks.
+		proofConfig atomic.Pointer[types.PartitionDescriptionRecord]
 		// Track the root round number to detect repeat UCs
 		lastRootRound atomic.Uint64
 		// Mutex to ensure sequential UC processing
@@ -169,7 +171,7 @@ type (
 	}
 
 	DurableProposalValidator interface {
-		ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte) (bool, error)
+		ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte, mode ProofMode) (bool, ConsistencyProof, error)
 	}
 
 	DurableProposalAbandoner interface {
@@ -224,6 +226,15 @@ func NewBFTClient(
 		// the shard's configuration changes live (validator-registry kinds 6 and 8): successors are fetched from the root and checked against
 		// the hash its seal committed to
 		bftClient.SetShardConfSource(rest.NewBFTRestClient(conf.RPCAddress))
+	}
+	pdr := conf.ShardConf
+	source := "configuration"
+	if bftClient.follow != nil && bftClient.follow.latest != pdr {
+		pdr = bftClient.follow.latest
+		source = "checkpoint"
+	}
+	if err := bftClient.setProofConfig(pdr, source); err != nil {
+		return nil, err
 	}
 	bftClient.status.Store(idle)
 	bftClient.luc.Store(luc)
@@ -775,7 +786,10 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 		return fmt.Errorf("failed to check repeat UC: %w", err)
 	}
 	c.noteAuthenticated(ctx, uc)
-	c.publishConf(uc) // accepted sequence progress: the configuration this certificate commits to is the live one
+	if err := c.activateProofConfig(ctx, uc, tr); err != nil {
+		return err
+	}
+	c.publishConf(uc)
 	if isRepeat {
 		c.logger.WithContext(ctx).Warn("Received repeat UC - root chain timed out waiting for certification",
 			"partitionRound", uc.GetRoundNumber(),
@@ -1299,6 +1313,66 @@ func (c *BFTClientImpl) followTopology() {
 	}
 }
 
+// ProofMode is pinned to the shard epoch that authorizes a proposal.
+type ProofMode struct {
+	Enabled bool
+	Epoch   uint64
+}
+
+func (c *BFTClientImpl) ProofMode() ProofMode {
+	pdr := c.proofConfig.Load()
+	if pdr == nil {
+		return ProofMode{}
+	}
+	enabled, _ := c.conf.ConsistencyProofs(pdr) // validated before publication
+	return ProofMode{Enabled: enabled, Epoch: pdr.Epoch}
+}
+
+func (c *BFTClientImpl) setProofConfig(pdr *types.PartitionDescriptionRecord, source string) error {
+	enabled, err := c.conf.ConsistencyProofs(pdr)
+	if err != nil {
+		return err
+	}
+	if enabled && pdr.PartitionParams["proof_type"] != "aggregator_rsmt_v1" {
+		source = "local test override"
+	}
+	c.proofConfig.Store(pdr)
+	c.logger.Info("Consistency proofs", "enabled", enabled, "source", source, "epoch", pdr.Epoch)
+	return nil
+}
+
+func (c *BFTClientImpl) activateProofConfig(ctx context.Context, uc *types.UnicityCertificate, tr *certification.TechnicalRecord) error {
+	current := c.proofConfig.Load()
+	if current == nil {
+		return nil
+	}
+	pdr := current
+	if c.follow != nil {
+		c.follow.mu.Lock()
+		pdr = c.follow.known[c.follow.ours.Key()][string(uc.ShardConfHash)]
+		c.follow.mu.Unlock()
+	}
+	if pdr == nil || pdr.Epoch != tr.Epoch {
+		return fmt.Errorf("%w: no current authenticated configuration for shard %s epoch %d", ErrShardConfPending, c.shardID, tr.Epoch)
+	}
+	// The installed file can be one epoch ahead. The follower has verified
+	// its predecessor against that file. Only the first live seal can select it.
+	if pdr.Epoch < current.Epoch && (c.follow == nil || current != c.follow.start ||
+		c.nextExpectedRound.Load() != 0 || current.Epoch-pdr.Epoch != 1) {
+		return fmt.Errorf("%w: no current authenticated configuration for shard %s epoch %d", ErrShardConfPending, c.shardID, tr.Epoch)
+	}
+	if pdr != current && pdr.Epoch == current.Epoch {
+		return fmt.Errorf("%w: conflicting shard configuration at epoch %d", ErrInvalidUCSequence, tr.Epoch)
+	}
+	if pdr != current {
+		if err := c.setProofConfig(pdr, "certificate"); err != nil {
+			c.publishFatalError(ctx, err)
+			return err
+		}
+	}
+	return nil
+}
+
 // publishConf makes the configuration an accepted certificate commits to the live configuration (and persists it).
 func (c *BFTClientImpl) publishConf(uc *types.UnicityCertificate) {
 	if c.follow == nil {
@@ -1724,6 +1798,7 @@ func (c *BFTClientImpl) abandonProposedBlockLocked(ctx context.Context, reason s
 	}
 	c.proposedBlock = nil
 	c.resumedDurableProposal = false
+	c.pending = nil
 	return nil
 }
 
@@ -1756,6 +1831,13 @@ func (c *BFTClientImpl) resubmitPendingLocked(ctx context.Context, uc *types.Uni
 	}
 	if c.proposedBlock.Index == nil || c.proposedBlock.Index.Uint64() != p.round || p.round != tr.Round {
 		return false
+	}
+	if c.proofConfig.Load() != nil {
+		ir := p.req.InputRecord
+		if ir.Epoch != tr.Epoch || ir.Timestamp != referenceTimeFromUC(luc) ||
+			!bytes.Equal(ir.PreviousHash, luc.InputRecord.Hash) || (p.req.ZkProof != nil) != c.ProofMode().Enabled {
+			return false
+		}
 	}
 	now := c.clock()
 	if now.Sub(p.sentAt) < ResubmitMinInterval || p.resends >= MaxResubmits {
@@ -1801,12 +1883,14 @@ func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNu
 		return false, err
 	}
 	valid := proposalExtendsCertifiedState(block, luc, baseRoot) && block.ReferenceTime == referenceTimeFromUC(luc)
-	if valid && len(block.ProposalBaseRoot) == 0 {
+	mode := c.ProofMode()
+	var proof ConsistencyProof
+	if valid && (mode.Enabled || len(block.ProposalBaseRoot) == 0) {
 		validator, ok := c.roundManager.(DurableProposalValidator)
 		if !ok {
-			return false, errors.New("cannot validate legacy durable proposal base")
+			return false, errors.New("cannot validate durable proposal")
 		}
-		valid, err = validator.ValidateDurableProposal(ctx, block, baseRoot)
+		valid, proof, err = validator.ValidateDurableProposal(ctx, block, baseRoot, mode)
 		if err != nil {
 			return false, fmt.Errorf("failed to validate durable proposal %s: %w", block.Index.String(), err)
 		}
@@ -1830,7 +1914,7 @@ func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNu
 	c.proposedBlock = block
 	c.resumedDurableProposal = true
 	c.certRequestTime.Store(time.Now().UnixNano())
-	if err := c.sendCertificationRequest(ctx, block); err != nil {
+	if err := c.sendCertificationRequest(ctx, block, proof); err != nil {
 		metrics.BFTErrorsTotal.Inc()
 		return true, fmt.Errorf("failed to resend durable proposal %s: %w", block.Index.String(), err)
 	}
@@ -1848,7 +1932,7 @@ func proposalExtendsCertifiedState(block *models.Block, luc *types.UnicityCertif
 	return parentMatches && (len(block.ProposalBaseRoot) == 0 || bytes.Equal(block.ProposalBaseRoot, baseRoot))
 }
 
-func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *models.Block) error {
+func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *models.Block, proof ConsistencyProof) error {
 	luc, err := c.waitForLatestUC(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to prepare certification request: %w", err)
@@ -1876,7 +1960,7 @@ func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *mod
 		return errors.New("BFT client network is not initialized")
 	}
 
-	// send new input record for certification
+	// Build the certification request.
 	req := &certification.BlockCertificationRequest{
 		PartitionID: c.PartitionID(),
 		ShardID:     c.ShardID(),
@@ -1884,8 +1968,19 @@ func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *mod
 		InputRecord: inputRecord,
 	}
 
-	if err = req.Sign(signer); err != nil {
-		return fmt.Errorf("failed to sign certification request: %w", err)
+	if pending := c.pending; pending != nil && pending.round == roundNumber &&
+		pending.req.InputRecord.Epoch == inputRecord.Epoch &&
+		pending.req.InputRecord.Timestamp == inputRecord.Timestamp &&
+		bytes.Equal(pending.req.InputRecord.PreviousHash, inputRecord.PreviousHash) &&
+		bytes.Equal(pending.req.InputRecord.Hash, inputRecord.Hash) &&
+		bytes.Equal(pending.req.ZkProof, proof.Bytes) && pending.req.BlockSize == proof.Count {
+		if err := c.checkProofMode(req, proof); err != nil {
+			return err
+		}
+		return c.submit(ctx, pending.req, luc)
+	}
+	if err := c.signRequest(req, signer, proof); err != nil {
+		return fmt.Errorf("failed to prepare signed certification request: %w", err)
 	}
 	c.logger.WithContext(ctx).Info(fmt.Sprintf("Round %d sending block certification request to root chain, IR hash %X",
 		req.InputRecord.RoundNumber, req.InputRecord.Hash))
@@ -1998,6 +2093,10 @@ func (c *BFTClientImpl) verifyLocalRootExtendsLatestUC(ctx context.Context, luc 
 }
 
 func (c *BFTClientImpl) CertificationRequest(ctx context.Context, block *models.Block) error {
+	return c.CertificationRequestWithProof(ctx, block, ConsistencyProof{})
+}
+
+func (c *BFTClientImpl) CertificationRequestWithProof(ctx context.Context, block *models.Block, proof ConsistencyProof) error {
 	c.logger.WithContext(ctx).Info("CertificationRequest called",
 		"blockNumber", block.Index.String(),
 		"rootHash", block.RootHash.String(),
@@ -2057,7 +2156,7 @@ func (c *BFTClientImpl) CertificationRequest(ctx context.Context, block *models.
 		"blockNumber", block.Index.String(),
 		"roundNumber", block.Index.Uint64())
 
-	if err := c.sendCertificationRequest(ctx, block); err != nil {
+	if err := c.sendCertificationRequest(ctx, block, proof); err != nil {
 		if errors.Is(err, ErrCertifiedStateMismatch) || errors.Is(err, ErrStaleCertificationRound) {
 			// A preflight refusal did not submit this proposal. Its storage
 			// owner will abandon it; do not retain it in the UC handler.

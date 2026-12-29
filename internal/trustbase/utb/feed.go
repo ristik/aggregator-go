@@ -8,8 +8,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/unicitynetwork/bft-go-base/types"
 
-	"github.com/unicitynetwork/bft-core/gettrustbase"
-	"github.com/unicitynetwork/bft-core/utbstore"
+	"github.com/unicitynetwork/bft-core/core/trustbase/query"
+	"github.com/unicitynetwork/bft-core/core/trustbase/store"
 )
 
 // Entries arrive attached to certification responses (Ingest) and, for a gap, from the

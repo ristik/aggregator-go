@@ -10,7 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	cmdbft "github.com/unicitynetwork/bft-core/cli/ubft/cmd"
-	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
 	abcrypto "github.com/unicitynetwork/bft-go-base/crypto"
 	"github.com/unicitynetwork/bft-go-base/types"
 
@@ -171,8 +171,8 @@ func (m *stubRoundManager) LoadDurableProposal(_ context.Context, blockNumber *a
 	return m.durableLoadedBlock, m.durableLoadFound, nil
 }
 
-func (m *stubRoundManager) ValidateDurableProposal(context.Context, *models.Block, []byte) (bool, error) {
-	return true, nil
+func (m *stubRoundManager) ValidateDurableProposal(context.Context, *models.Block, []byte, ProofMode) (bool, ConsistencyProof, error) {
+	return true, ConsistencyProof{}, nil
 }
 
 func (m *stubRoundManager) AbandonDurableProposal(_ context.Context, block *models.Block) error {
@@ -1788,4 +1788,43 @@ func TestBFTClientStubStartsAfterTheCommittedHeight(t *testing.T) {
 			require.Equal(t, tc.want, rm.startedRounds[0].Uint64())
 		})
 	}
+}
+
+func TestConsistencyProofSignedAndResent(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	c := &BFTClientImpl{logger: log, conf: &config.BFTConfig{}}
+	pdr := &types.PartitionDescriptionRecord{Epoch: 1, PartitionParams: map[string]string{"proof_type": "aggregator_rsmt_v1"}}
+	require.NoError(t, c.setProofConfig(pdr, "configuration"))
+	signer, err := abcrypto.NewInMemorySecp256K1Signer()
+	require.NoError(t, err)
+	v, err := signer.Verifier()
+	require.NoError(t, err)
+	root := bytes.Repeat([]byte{1}, api.SiblingSize)
+	uc := testUnicityCertificate(11, 21, root, nil)
+	c.nextExpectedEpoch.Store(1)
+	ir, err := c.buildCertificationInputRecord(uc, root, 12, testSealTimestamp)
+	require.NoError(t, err)
+	req := &certification.BlockCertificationRequest{PartitionID: 7, NodeID: "validator", InputRecord: ir}
+	proof := ConsistencyProof{Mode: c.ProofMode(), Bytes: []byte{0, 0, 0, 0}}
+	require.ErrorIs(t, c.signRequest(req, signer, ConsistencyProof{}), ErrStaleCertificationRound)
+	require.NoError(t, c.signRequest(req, signer, proof))
+	require.Equal(t, proof.Bytes, req.ZkProof)
+	require.NoError(t, req.IsValid(v))
+	req.BlockSize++
+	require.Error(t, req.IsValid(v))
+	req.BlockSize--
+	c.proposedBlock = &models.Block{Index: api.NewBigIntFromUint64(12)}
+	c.pending = &pendingRequest{round: 12, req: req}
+	c.deliver = func(_ context.Context, delivered *certification.BlockCertificationRequest, _ *types.UnicityCertificate) error {
+		require.Same(t, req, delivered)
+		require.NoError(t, delivered.IsValid(v))
+		return nil
+	}
+	tr := &certification.TechnicalRecord{Epoch: 1, Round: 12}
+	require.True(t, c.resubmitPendingLocked(t.Context(), uc, uc, tr))
+	uc.UnicitySeal.Timestamp++
+	require.False(t, c.resubmitPendingLocked(t.Context(), uc, uc, tr))
+	require.NoError(t, c.setProofConfig(&types.PartitionDescriptionRecord{Epoch: 2}, "certificate"))
+	require.ErrorIs(t, c.signRequest(req, signer, proof), ErrStaleCertificationRound)
 }

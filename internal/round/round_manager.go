@@ -67,6 +67,7 @@ type Round struct {
 	// the input record timestamp. Reading the latest certificate again at
 	// proposal time could disagree with the leaves already inserted.
 	ReferenceTime uint64
+	proof         bft.ConsistencyProof
 	StartTime     time.Time
 	State         RoundState
 	Commitments   []*models.CertificationRequest
@@ -121,6 +122,8 @@ type RoundManager struct {
 	smtBackend      smtbackend.Backend
 	rootClient      RootAggregatorClient
 	bftClient       bft.BFTClient
+	// Unconsumed requests from a size-limited proposal, guarded by roundMutex.
+	deferredCommitments []*models.CertificationRequest
 	// proofPub publishes finalized states to the retained-view catalog; nil when
 	// consolidation proof views are not supported by this deployment.
 	proofPub     *proofpub.Publisher
@@ -644,6 +647,20 @@ func (rm *RoundManager) StartNewRoundWithSnapshot(
 	proposalRecordsStaged bool,
 	proposalID string,
 ) error {
+	return rm.startNewRound(ctx, roundNumber, referenceTime, snapshot, commitments, leaves, proposalRecordsStaged, proposalID, bft.ConsistencyProof{Mode: rm.proofMode()})
+}
+
+func (rm *RoundManager) startNewRound(
+	ctx context.Context,
+	roundNumber *api.BigInt,
+	referenceTime uint64,
+	snapshot smtbackend.Snapshot,
+	commitments []*models.CertificationRequest,
+	leaves []smtbackend.LeafInput,
+	proposalRecordsStaged bool,
+	proposalID string,
+	proof bft.ConsistencyProof,
+) error {
 	rm.logger.WithContext(ctx).Info("StartNewRound called",
 		"roundNumber", roundNumber.String(),
 		"commitments", len(commitments))
@@ -740,6 +757,7 @@ func (rm *RoundManager) StartNewRoundWithSnapshot(
 	round := &Round{
 		Number:                roundNumber,
 		ReferenceTime:         referenceTime,
+		proof:                 proof,
 		StartTime:             time.Now(),
 		State:                 RoundStateProcessing,
 		Commitments:           commitments,
@@ -927,6 +945,7 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 	}
 	rm.roundMutex.Unlock()
 
+	var proofDrops []commitmentDrop
 	if !preCollected && !rm.config.Sharding.Mode.IsChild() {
 		collectDuration := rm.config.Processing.CollectPhaseDuration
 		if collectDuration <= 0 {
@@ -948,37 +967,53 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 				rm.roundMutex.Unlock()
 				return nil
 			}
-			select {
-			case commitment := <-rm.commitmentStream:
-				round.Commitments = append(round.Commitments, commitment)
-				var dropped []commitmentDrop
-				if len(round.Commitments)%miniBatchSize == 0 {
-					batch := round.Commitments[len(round.Commitments)-miniBatchSize:]
-					var err error
-					pendingBefore := len(round.PendingCommitments)
-					flushStart := time.Now()
-					dropped, err = rm.processMiniBatchForRound(ctx, round, batch)
-					flushElapsed := time.Since(flushStart)
-					added := len(round.PendingCommitments) - pendingBefore
-					flushCalls++
-					flushAdded += added
-					flushTotal += flushElapsed
-					if flushElapsed > flushMax {
-						flushMax = flushElapsed
-					}
-					if err != nil {
-						rm.roundMutex.Unlock()
-						return err
-					}
+			if round.proof.Mode.Enabled && rm.config.Processing.MaxCommitmentsPerRound > 0 &&
+				len(round.Commitments) >= rm.config.Processing.MaxCommitmentsPerRound {
+				rm.roundMutex.Unlock()
+				break
+			}
+			var commitment *models.CertificationRequest
+			if len(rm.deferredCommitments) > 0 {
+				commitment = rm.deferredCommitments[0]
+				rm.deferredCommitments = rm.deferredCommitments[1:]
+			} else {
+				select {
+				case commitment = <-rm.commitmentStream:
+				case <-ctx.Done():
+					rm.roundMutex.Unlock()
+					return ctx.Err()
+				default:
+					rm.roundMutex.Unlock()
+					time.Sleep(10 * time.Millisecond)
+					continue
 				}
-				rm.roundMutex.Unlock()
+			}
+			round.Commitments = append(round.Commitments, commitment)
+			var dropped []commitmentDrop
+			if len(round.Commitments)%miniBatchSize == 0 {
+				batch := round.Commitments[len(round.Commitments)-miniBatchSize:]
+				var err error
+				pendingBefore := len(round.PendingCommitments)
+				flushStart := time.Now()
+				dropped, err = rm.processMiniBatchForRound(ctx, round, batch)
+				flushElapsed := time.Since(flushStart)
+				added := len(round.PendingCommitments) - pendingBefore
+				flushCalls++
+				flushAdded += added
+				flushTotal += flushElapsed
+				if flushElapsed > flushMax {
+					flushMax = flushElapsed
+				}
+				if err != nil {
+					rm.roundMutex.Unlock()
+					return err
+				}
+			}
+			rm.roundMutex.Unlock()
+			if round.proof.Mode.Enabled {
+				proofDrops = append(proofDrops, dropped...)
+			} else {
 				rm.resolveDroppedCommitments(ctx, dropped)
-			case <-ctx.Done():
-				rm.roundMutex.Unlock()
-				return ctx.Err()
-			default:
-				rm.roundMutex.Unlock()
-				time.Sleep(10 * time.Millisecond)
 			}
 		}
 
@@ -1008,6 +1043,21 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 				return err
 			}
 		}
+		if round.proof.Mode.Enabled {
+			tail, acceptedDrops, err := rm.prepareProof(ctx, round, append(proofDrops, dropped...))
+			if err != nil {
+				rm.roundMutex.Unlock()
+				if rm.dropStaleProposal(ctx, roundNumber, err) {
+					return nil
+				}
+				return err
+			}
+			if len(tail) != 0 {
+				rm.deferredCommitments = append(tail, rm.deferredCommitments...)
+			}
+			rm.markProofsPending(round.PendingCommitments)
+			dropped = acceptedDrops
+		}
 		collectedCount = len(round.Commitments)
 		rm.roundMutex.Unlock()
 		rm.resolveDroppedCommitments(ctx, dropped)
@@ -1035,7 +1085,9 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 	}
 	commitmentCount := len(round.Commitments)
 	var rootHash api.HexBytes
-	if round.Snapshot != nil {
+	if round.proof.Bytes != nil && round.PendingRootHash != nil {
+		rootHash = round.PendingRootHash
+	} else if round.Snapshot != nil {
 		rootHashRaw, err := round.Snapshot.RootHashRaw(ctx)
 		if err != nil {
 			rm.roundMutex.Unlock()
@@ -1053,10 +1105,7 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 		"rootHash", rootHash.String())
 
 	if err := rm.proposeBlock(ctx, round, roundNumber, rootHash); err != nil {
-		if errors.Is(err, bft.ErrStaleCertificationRound) {
-			rm.logger.WithContext(ctx).Info("Dropping stale round proposal",
-				"roundNumber", roundNumber.String(),
-				"error", err.Error())
+		if rm.dropStaleProposal(ctx, roundNumber, err) {
 			return nil
 		}
 		return fmt.Errorf("failed to propose block: %w", err)
@@ -1071,6 +1120,14 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 		"commitments", commitmentCount)
 
 	return nil
+}
+
+func (rm *RoundManager) dropStaleProposal(ctx context.Context, number *api.BigInt, err error) bool {
+	if !errors.Is(err, bft.ErrStaleCertificationRound) {
+		return false
+	}
+	rm.logger.WithContext(ctx).Info("Dropping stale round proposal", "roundNumber", number.String(), "error", err.Error())
+	return true
 }
 
 // redisCommitmentStreamer uses StreamCertificationRequests to continuously stream commitments.
@@ -1657,6 +1714,8 @@ func (rm *RoundManager) startPrecollectorLocked(ctx context.Context, base smtbac
 		return
 	}
 	cp := rm.newActivePrecollector(blockNumber)
+	cp.initial = rm.deferredCommitments
+	rm.deferredCommitments = nil
 	rm.precollector = cp
 	cp.Start(ctx, forked)
 }
@@ -1672,6 +1731,7 @@ func (rm *RoundManager) newActivePrecollector(blockNumber *api.BigInt) *childPre
 		"",
 		rm.stageProposedCommitments,
 	)
+	cp.manager = rm
 	return cp
 }
 
@@ -1683,7 +1743,7 @@ func (rm *RoundManager) collectMiniBatchSize() int {
 }
 
 func (rm *RoundManager) advancePrecollectorForHandoff(cp *childPrecollector, referenceTime uint64) (*preCollectionResult, error) {
-	return cp.AdvanceRound(referenceTime)
+	return cp.advance(referenceTime, rm.proofMode())
 }
 
 func validatePrecollectorBlockNumber(preResult *preCollectionResult, roundNumber *api.BigInt) error {
@@ -1770,7 +1830,7 @@ func (rm *RoundManager) StartNextRoundFromPrecollector(ctx context.Context, roun
 		preResult.snapshot.Discard(ctx)
 		return fmt.Errorf("failed to set precollector commit target: %w", err)
 	}
-	if err := rm.StartNewRoundWithSnapshot(ctx, roundNumber, referenceTime, preResult.snapshot, preResult.commitments, preResult.leaves, preResult.recordsStaged, preResult.proposalID); err != nil {
+	if err := rm.startNewRound(ctx, roundNumber, referenceTime, preResult.snapshot, preResult.commitments, preResult.leaves, preResult.recordsStaged, preResult.proposalID, preResult.proof); err != nil {
 		if errors.Is(err, ErrDeactivated) {
 			return nil
 		}
