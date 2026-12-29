@@ -628,6 +628,9 @@ func Load() (*Config, error) {
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("config validation failed: %w", err)
 	}
+	if config.BFT.Enabled && !config.UTB.Enabled() && config.BFT.RPCAddress == "" {
+		fmt.Fprintln(os.Stderr, "WARNING: BFT_RPC_ADDRESS is unset. In V1 mode the node cannot fetch the next trust base and will stop certifying at the next root epoch unless it is already installed.")
+	}
 
 	return config, nil
 }
