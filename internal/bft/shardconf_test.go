@@ -373,6 +373,12 @@ func TestAServedConfigurationMustHashToTheSealedValue(t *testing.T) {
 	other := *f.pdr1
 	other.PartitionID++
 	try(&other, confHashOf(t, &other)) // another shard's, even if it hashes to the sealed value
+	wrongType := *f.pdr1
+	wrongType.PartitionTypeID++
+	try(&wrongType, confHashOf(t, &wrongType))
+	wrongStart := *f.pdr1
+	wrongStart.EpochStart = f.pdr0.EpochStart
+	try(&wrongStart, confHashOf(t, &wrongStart))
 	wrongEpoch := *f.pdr1
 	wrongEpoch.Epoch = 5
 	try(&wrongEpoch, confHashOf(t, &wrongEpoch))
@@ -381,6 +387,16 @@ func TestAServedConfigurationMustHashToTheSealedValue(t *testing.T) {
 	require.ErrorIs(t, f.verify(f.cert(t, f.h1)), ErrShardConfPending)
 	f.resolve()
 	require.NoError(t, f.verify(f.cert(t, f.h1)), "the right one resolves")
+}
+
+func TestMissingPredecessorCannotAdvanceTheShard(t *testing.T) {
+	f := newFollowFixture(t)
+	delete(f.srv.byEpoch[types.ShardID{}.Key()], 1)
+	uc := f.cert(t, f.h2)
+	require.ErrorIs(t, f.verify(uc, 2), ErrShardConfPending)
+	f.resolve()
+	require.False(t, f.c.follow.isKnown(types.ShardID{}, f.h2))
+	require.Equal(t, f.h0, f.c.authn.currentConfHash())
 }
 
 func TestWithoutASourceTheClientKeepsItsStartupConfiguration(t *testing.T) {
@@ -452,9 +468,9 @@ func TestASplitShardAndItsSiblingsFollowAKind6Boundary(t *testing.T) {
 		return p
 	}
 	ours0, ours1 := mk(ours, 0, "o1"), mk(ours, 1, "o1", "o2")
-	sib1 := mk(sibling, 1, "s1", "s2") // the sibling changed too, in the same boundary
+	sib0, sib1 := mk(sibling, 0, "s1"), mk(sibling, 1, "s1", "s2") // the sibling changed too, in the same boundary
 	ourH1, sibH1 := confHashOf(t, ours1), confHashOf(t, sib1)
-	src := &confServer{byEpoch: map[string]map[uint64]*types.PartitionDescriptionRecord{ours.Key(): {1: ours1}, sibling.Key(): {1: sib1}}}
+	src := &confServer{byEpoch: map[string]map[uint64]*types.PartitionDescriptionRecord{ours.Key(): {1: ours1}, sibling.Key(): {0: sib0, 1: sib1}}}
 	after := prooftest.NewWithConfs(t, prooftest.Partition, 2, 8, prooftest.Hash("root-2"), 90, map[string][]byte{ours.Key(): ourH1, sibling.Key(): sibH1})
 	require.Equal(t, before.Shard, after.Shard)
 
@@ -487,7 +503,7 @@ func TestASplitShardAndItsSiblingsFollowAKind6Boundary(t *testing.T) {
 	require.Zero(t, c.proofStaging.Len(), "a view with unresolved configurations is deferred")
 	require.Len(t, f.pending, 2, "the sibling's configuration is queued too")
 	f.process(context.Background())
-	require.ElementsMatch(t, []string{ours.Key() + "@2", ours.Key() + "@1", sibling.Key() + "@2", sibling.Key() + "@1"}, src.calls,
+	require.ElementsMatch(t, []string{ours.Key() + "@2", ours.Key() + "@1", sibling.Key() + "@2", sibling.Key() + "@1", sibling.Key() + "@0"}, src.calls,
 		"each shard is asked for its own history, input record epoch + 1 first (the record's epoch here is 1)")
 	require.True(t, f.isKnown(ours, ourH1))
 	require.True(t, f.isKnown(sibling, sibH1))
@@ -966,7 +982,8 @@ func TestARestartResolvesTheFinalizedBlocksConfigurationsFromTheBlockItself(t *t
 				}
 				return p
 			}
-			ours0, ours1, sib1 := mk(ours, 0, "o1"), mk(ours, 1, "o1", "o2"), mk(sibling, 1, "s1", "s2")
+			ours0, ours1 := mk(ours, 0, "o1"), mk(ours, 1, "o1", "o2")
+			sib0, sib1 := mk(sibling, 0, "s1"), mk(sibling, 1, "s1", "s2")
 			after := prooftest.NewWithConfs(t, prooftest.Partition, 2, 8, root, 90, map[string][]byte{ours.Key(): confHashOf(t, ours1), sibling.Key(): confHashOf(t, sib1)})
 			ucBytes, err := types.Cbor.Marshal(after.UC)
 			require.NoError(t, err)
@@ -991,7 +1008,7 @@ func TestARestartResolvesTheFinalizedBlocksConfigurationsFromTheBlockItself(t *t
 			c.shardID = ours
 			topo := c.proofTopology.(*proofmaterial.StaticTopology)
 			topo.SetFollowing(map[string]bool{ours.Key(): true, sibling.Key(): true})
-			src := &confServer{byEpoch: map[string]map[uint64]*types.PartitionDescriptionRecord{ours.Key(): {1: ours1}, sibling.Key(): {1: sib1}}}
+			src := &confServer{byEpoch: map[string]map[uint64]*types.PartitionDescriptionRecord{ours.Key(): {1: ours1}, sibling.Key(): {0: sib0, 1: sib1}}}
 			fl := newShardConfFollower(src, ours0, before.Topo.ShardConfHashes[ours.Key()])
 			fl.checkpoint = cp
 			fl.restoreKnown(cp)
@@ -1229,14 +1246,15 @@ func TestAViewWithTwoNeedsAlwaysCompletesItsCallback(t *testing.T) {
 			ShardID: shard, T2Timeout: time.Second, Epoch: epoch, EpochStart: 1 + epoch*100,
 			Validators: []*types.NodeInfo{{NodeID: "n", SigKey: []byte{2, 1}, Stake: 1}}}
 	}
-	ours0, ours1, sib1 := mk(ours, 0), mk(ours, 1), mk(sibling, 1)
+	ours0, ours1 := mk(ours, 0), mk(ours, 1)
+	sib0, sib1 := mk(sibling, 0), mk(sibling, 1)
 	after := prooftest.NewWithConfs(t, prooftest.Partition, 2, 8, root, 90, map[string][]byte{ours.Key(): confHashOf(t, ours1), sibling.Key(): confHashOf(t, sib1)})
 	for i := 0; i < 200; i++ {
 		c, _ := newProofClient(t, &stubRoundManager{}, before)
 		c.shardID = ours
 		topo := c.proofTopology.(*proofmaterial.StaticTopology)
 		topo.SetFollowing(map[string]bool{ours.Key(): true, sibling.Key(): true})
-		src := &confServer{byEpoch: map[string]map[uint64]*types.PartitionDescriptionRecord{ours.Key(): {1: ours1}, sibling.Key(): {1: sib1}}}
+		src := &confServer{byEpoch: map[string]map[uint64]*types.PartitionDescriptionRecord{ours.Key(): {1: ours1}, sibling.Key(): {0: sib0, 1: sib1}}}
 		fl := newShardConfFollower(src, ours0, before.Topo.ShardConfHashes[ours.Key()])
 		fl.autostart = true
 		fl.deliver = c.redeliver

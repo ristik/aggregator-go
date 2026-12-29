@@ -697,6 +697,16 @@ func writeJSON(t *testing.T, dir, name string, v any) string {
 	return path
 }
 
+func TestLoadRefusesTheRetiredNextShardFile(t *testing.T) {
+	for _, path := range []string{"", "next.json", writeJSON(t, t.TempDir(), "null.json", nil)} {
+		t.Setenv("BFT_NEXT_SHARD_CONF_FILE", path)
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), "BFT_NEXT_SHARD_CONF_FILE") {
+			t.Fatalf("Load with retired next shard file %q returned %v", path, err)
+		}
+	}
+}
+
 func TestLoadPinnedGenesisWithoutV1Files(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BFT_ENABLED", "true")

@@ -34,15 +34,14 @@ import (
 //
 // Availability. Resolution never runs on the message loop. An authentic certificate with an unknown hash is dropped with
 // ErrShardConfPending and the hash is queued (coalesced by shard and hash); one worker fetches it with a total time budget, directly at
-// the epoch the authenticated certificate names (the technical record's epoch, the input record's epoch and its successor: no search
-// across epochs), backs off exponentially after a failure, and on success hands the dropped certificate back to the message loop.
+// the epoch the authenticated certificate names (the technical record's epoch, the input record's epoch and its successor), backs off exponentially after a failure, and on success hands the dropped certificate back to the message loop.
 //
 // Publication. Knowing a configuration only lets certificates that commit to it verify, so historical certificates keep verifying against
 // the configuration they were certified under and a certificate that is then discarded as stale changes nothing. The configuration of
 // the newest certificate the sequence checks accepted is published (publish), and only that is persisted in the checkpoint a restart
 // resumes from.
 
-// ShardConfSource serves the configuration of one epoch of a shard (a root's GET /api/v1/shardConf). Its answer is untrusted: the client
+// ShardConfSource serves the configuration of one epoch of a shard (a root's POST /api/v1/q3/shard-conf). Its answer is untrusted: the client
 // checks it against the sealed hash.
 type ShardConfSource interface {
 	ShardConfig(ctx context.Context, partition types.PartitionID, shard types.ShardID, epoch uint64) (*types.PartitionDescriptionRecord, error)
@@ -373,6 +372,9 @@ func (f *shardConfFollower) resolve(ctx context.Context, l *lookup) {
 		if err != nil || pdr.Epoch != epoch || pdr.NetworkID != f.network || pdr.PartitionID != f.partition || !pdr.ShardID.Equal(l.shard) || !bytes.Equal(h, l.sealed) {
 			continue
 		}
+		if !f.validSuccessor(ctx, pdr) {
+			continue
+		}
 		f.complete(l, h, pdr)
 		return
 	}
@@ -384,6 +386,53 @@ func (f *shardConfFollower) resolve(ctx context.Context, l *lookup) {
 	}
 	l.next = f.now().Add(back)
 	f.mu.Unlock()
+}
+
+// validSuccessor checks the sealed configuration against the closest earlier
+// configuration we hold. A node that missed a change checks the intervening
+// records within the same fetch budget. Only the sealed record becomes known.
+func (f *shardConfFollower) validSuccessor(ctx context.Context, next *types.PartitionDescriptionRecord) bool {
+	f.mu.Lock()
+	var prev *types.PartitionDescriptionRecord
+	for _, known := range f.known[next.ShardID.Key()] {
+		if known.Epoch == next.Epoch {
+			f.mu.Unlock()
+			return false
+		}
+		if known.Epoch < next.Epoch && (prev == nil || known.Epoch > prev.Epoch) {
+			prev = known
+		}
+	}
+	partitionType := f.latest.PartitionTypeID
+	f.mu.Unlock()
+	if next.PartitionTypeID != partitionType {
+		return false
+	}
+	if prev == nil {
+		// A sibling can first appear in a view after its own change.
+		if next.ShardID.Equal(f.ours) {
+			return false
+		}
+		if next.Epoch == 0 {
+			return true
+		}
+		var err error
+		prev, err = f.source.ShardConfig(ctx, f.partition, next.ShardID, next.Epoch-1)
+		if err != nil || prev == nil {
+			return false
+		}
+	}
+	for epoch := prev.Epoch + 1; epoch < next.Epoch; epoch++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		record, err := f.source.ShardConfig(ctx, f.partition, next.ShardID, epoch)
+		if err != nil || record == nil || record.Verify(prev) != nil {
+			return false
+		}
+		prev = record
+	}
+	return next.Verify(prev) == nil
 }
 
 // complete records a verified configuration and finishes the lookup registered under its key: the responses it holds move to the handback
@@ -552,10 +601,19 @@ func (f *shardConfFollower) restore(path string, verify func(uc *types.UnicityCe
 		return errors.New("the checkpoint configuration is not the one its certificate commits to, or is of another shard")
 	}
 	f.mu.Lock()
-	later := pdr.Epoch > f.latest.Epoch
+	start := f.latest
+	later := pdr.Epoch > start.Epoch
 	f.mu.Unlock()
 	if !later {
 		return nil
+	}
+	if pdr.PartitionTypeID != start.PartitionTypeID || pdr.EpochStart <= start.EpochStart {
+		return errors.New("the checkpoint changes partition type or does not advance the epoch start")
+	}
+	if pdr.Epoch == start.Epoch+1 {
+		if err := pdr.Verify(start); err != nil {
+			return err
+		}
 	}
 	if err := verify(uc); err != nil {
 		return fmt.Errorf("the checkpoint certificate does not authenticate: %w", err)
@@ -670,7 +728,11 @@ func (f *shardConfFollower) restoreKnown(path string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, pdr := range all {
-		if pdr == nil || pdr.NetworkID != f.network || pdr.PartitionID != f.partition {
+		if pdr == nil || pdr.NetworkID != f.network || pdr.PartitionID != f.partition || pdr.PartitionTypeID != f.latest.PartitionTypeID {
+			continue
+		}
+		// Local changes require the authenticated checkpoint or a fresh lookup.
+		if pdr.ShardID.Equal(f.ours) {
 			continue
 		}
 		h, err := pdr.Hash(crypto.SHA256)

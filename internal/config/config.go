@@ -430,6 +430,10 @@ func (c *BFTConfig) Validate() error {
 
 // Load loads configuration from environment variables with defaults
 func Load() (*Config, error) {
+	if _, set := os.LookupEnv("BFT_NEXT_SHARD_CONF_FILE"); set {
+		return nil, errors.New("BFT_NEXT_SHARD_CONF_FILE is no longer supported. Set BFT_RPC_ADDRESS to follow changes from the root, or use BFT_SHARD_CONF_FILE alone for a fixed pin")
+	}
+
 	config := &Config{
 		Chain: ChainConfig{
 			ID:      getEnvOrDefault("CHAIN_ID", "unicity"),
@@ -577,7 +581,7 @@ func Load() (*Config, error) {
 		Enabled:                    getEnvBoolOrDefault("BFT_ENABLED", true),
 		AllowStub:                  getEnvBoolOrDefault("BFT_ALLOW_STUB", false),
 		Address:                    getEnvOrDefault("BFT_ADDRESS", "/ip4/0.0.0.0/tcp/9000"),
-		RPCAddress:                 getEnvOrDefault("BFT_RPC_ADDRESS", "http://127.0.0.1:8002"),
+		RPCAddress:                 strings.TrimSpace(os.Getenv("BFT_RPC_ADDRESS")),
 		ShardConfCheckpointFile:    getEnvOrDefault("BFT_SHARD_CONF_CHECKPOINT_FILE", "bft-config/shard-conf-checkpoint.json"),
 		AnnounceAddresses:          strings.Split(getEnvOrDefault("BFT_ANNOUNCE_ADDRESSES", ""), ","),
 		BootstrapAddresses:         strings.Split(getEnvOrDefault("BFT_BOOTSTRAP_ADDRESSES", ""), ","),
