@@ -201,6 +201,10 @@ func main() {
 			log.WithComponent("main").Error("Trust-base history refused", "error", err.Error())
 			gracefulExit(asyncLogger, 1)
 		}
+		// Logged before the BFT client starts, so it names the history as it was stored.
+		epoch, id := guard.History().Tip()
+		log.WithComponent("main").Info("Serving the trust-base history", "network", guard.History().Network(), "genesisEpoch", guard.History().GenesisEpoch(),
+			"tipEpoch", epoch, "tipEntryId", fmt.Sprintf("0x%x", id))
 	}
 
 	// Create trust base manager if BFT is enabled, otherwise use trust base store as the provider. With the signed history the BFT client authenticates
@@ -342,9 +346,6 @@ func main() {
 	// aggregator itself holds, stops the start; it never falls back to the version 1 trust bases.
 	if guard != nil {
 		go refreshTrustBaseHistory(ctx, log, guard.History())
-		epoch, id := guard.History().Tip()
-		log.WithComponent("main").Info("Serving the trust-base history", "network", guard.History().Network(), "genesisEpoch", guard.History().GenesisEpoch(),
-			"tipEpoch", epoch, "tipEntryId", fmt.Sprintf("0x%x", id))
 	}
 
 	// get_inclusion_proofs.v1: served from the retained-view catalog, or explicitly
