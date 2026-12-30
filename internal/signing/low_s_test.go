@@ -1,10 +1,12 @@
 package signing
 
 import (
+	"bytes"
 	"math/big"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/stretchr/testify/require"
 
 	"github.com/unicitynetwork/aggregator-go/internal/models"
@@ -46,6 +48,17 @@ func TestVerifyHash_LowSAccepted(t *testing.T) {
 	ok, err := svc.VerifyHashWithPublicKey(hash, sig, pub)
 	require.NoError(t, err)
 	require.True(t, ok)
+}
+
+func TestVerifyHashRecoveryMatchesCompact(t *testing.T) {
+	svc, hash, sig, pub := lowSFixture(t)
+	for id := byte(0); id < 4; id++ {
+		sig[64] = id
+		want, _, recoveryErr := ecdsa.RecoverCompact(convertUnicityToBtcec(sig), hash)
+		ok, err := svc.VerifyHashWithPublicKey(hash, sig, pub)
+		require.Equal(t, recoveryErr != nil, err != nil)
+		require.Equal(t, recoveryErr == nil && bytes.Equal(want.SerializeCompressed(), pub), ok)
+	}
 }
 
 func TestVerifyHash_highSTwinRejected(t *testing.T) {

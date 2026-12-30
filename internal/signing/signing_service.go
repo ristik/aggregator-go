@@ -1,12 +1,14 @@
 package signing
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
@@ -127,22 +129,22 @@ func (s *SigningService) VerifyHashWithPublicKey(dataHash []byte, signature []by
 		return false, err
 	}
 
-	// Convert from Unicity's [R || S || V] format to btcec's [V || R || S] format
-	compactSig := convertUnicityToBtcec(signature)
-
-	// For compact signatures, we need to recover the public key and verify it matches
-	// Recover public key from signature
-	recoveredPubKey, _, err := ecdsa.RecoverCompact(compactSig, dataHash)
+	// Ecrecover accepts our R || S || V layout and uses libsecp256k1 in
+	// CGO builds. Keep btcec's arbitrary-length hash support for callers
+	// outside the 32-byte certification path.
+	if len(dataHash) == sha256.Size {
+		recovered, err := crypto.Ecrecover(dataHash, signature)
+		if err != nil {
+			return false, fmt.Errorf("failed to recover public key from signature: %w", err)
+		}
+		return bytes.Equal(recovered, pubKey.SerializeUncompressed()), nil
+	}
+	recoveredPubKey, _, err := ecdsa.RecoverCompact(convertUnicityToBtcec(signature), dataHash)
 	if err != nil {
 		return false, fmt.Errorf("failed to recover public key from signature: %w", err)
 	}
 
-	// Check if the recovered public key matches the provided public key
-	if !recoveredPubKey.IsEqual(pubKey) {
-		return false, nil // Witness doesn't match the public key
-	}
-
-	return true, nil
+	return recoveredPubKey.IsEqual(pubKey), nil
 }
 
 // checkCanonicalSignature enforces the unlock signature rule shared with the SDKs:
