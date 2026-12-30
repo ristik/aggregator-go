@@ -239,7 +239,7 @@ func TestPrefetchForwardProgressWithTrackedBacklog(t *testing.T) {
 		}
 		page := poll - poll/10
 		require.Len(t, rm.commitmentStream, pageSize)
-		for _, row := range queue.rows[page*pageSize:(page+1)*pageSize] {
+		for _, row := range queue.rows[page*pageSize : (page+1)*pageSize] {
 			delivery := <-rm.commitmentStream
 			require.Equal(t, row.ID, delivery.ID)
 			if row == queue.rows[pageSize] {
