@@ -219,6 +219,7 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 				stageStart := time.Now()
 				err := cp.stageProposed(ctx, blockNumber, proposalID, 0, added)
 				stageElapsed := time.Since(stageStart)
+				metrics.ProposalStorageDuration.Observe(stageElapsed.Seconds())
 				outcome.stats.stageTotal = stageElapsed
 				outcome.stats.stageMax = stageElapsed
 				stageDone <- err
@@ -389,11 +390,13 @@ func (cp *childPrecollector) addBatch(
 		return nil, nil, expired, nil
 	}
 
+	start := time.Now()
 	added, addedLeaves, dropped, err := addCommitmentLeaves(ctx, cp.logger, snapshot, leavesToAdd, valid)
 	if err != nil {
 		cp.logger.WithContext(ctx).Error("Failed to add precollector leaves", "error", err.Error())
 		return nil, nil, nil, err
 	}
+	metrics.SMTAddLeavesDuration.Observe(time.Since(start).Seconds())
 	return added, addedLeaves, append(expired, dropped...), nil
 }
 

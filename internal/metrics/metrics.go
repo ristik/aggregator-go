@@ -370,7 +370,7 @@ var (
 	ProposalStorageDuration = promauto.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:    "aggregator_proposal_storage_duration_seconds",
-			Help:    "Time per durable proposal transaction storing the block and its records.",
+			Help:    "Time per proposal storage operation, including precollector record staging and durable block transactions.",
 			Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 20},
 		},
 	)
