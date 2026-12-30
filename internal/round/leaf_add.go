@@ -130,6 +130,11 @@ func (rm *RoundManager) resolveDroppedCommitments(ctx context.Context, drops []c
 	if len(drops) == 0 {
 		return
 	}
+	defer func() {
+		for _, drop := range drops {
+			rm.releaseMongo(drop.request)
+		}
+	}()
 	var terminal []*models.CertificationRequest
 	var expirations map[*models.CertificationRequest]bool
 	var conflicts []interfaces.CertificationRequestAck

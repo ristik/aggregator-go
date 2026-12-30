@@ -17,16 +17,22 @@ import (
 
 type proofTestClient struct {
 	*ucLockClient
-	limit    int
-	limitErr error
-	proofs   chan bft.ConsistencyProof
+	limit           int
+	limitErr        error
+	staleAfterSplit bool
+	limitCounts     []uint64
+	proofs          chan bft.ConsistencyProof
 }
 
 func (c *proofTestClient) ProofMode() bft.ProofMode {
 	return bft.ProofMode{Enabled: true, Epoch: 1}
 }
 
-func (c *proofTestClient) ProofLimit(uint64, uint64, []byte, uint64) (int, error) {
+func (c *proofTestClient) ProofLimit(_ uint64, _ uint64, _ []byte, count uint64) (int, error) {
+	c.limitCounts = append(c.limitCounts, count)
+	if c.staleAfterSplit && len(c.limitCounts) == 2 {
+		return 0, bft.ErrStaleCertificationRound
+	}
 	return c.limit, c.limitErr
 }
 
@@ -168,4 +174,67 @@ func TestConsistencyProofStaleDuringPreparation(t *testing.T) {
 	block := requireProposalAtBoundary(t, client.sent, fatal)
 	require.EqualValues(t, 1755000001, block.ReferenceTime)
 	require.EqualValues(t, 1, (<-c.proofs).Count)
+}
+
+func TestMongoProofSplitReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rows  int
+		limit int
+	}{
+		{"new_seal_after_split", 2, 71},
+		{"mixed_rounds", 64, 540},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			rm, client, fatal := newSameRoundTestManager(t, "test_split_"+tc.name)
+			c := &proofTestClient{ucLockClient: client, limit: tc.limit, proofs: make(chan bft.ConsistencyProof, 1)}
+			rm.bftClient = c
+			rm.config.Processing.CollectPhaseDuration = 30 * time.Millisecond
+			rm.commitmentStream = make(chan *models.CertificationRequest, 128)
+			for _, row := range testutil.CreateTestCertificationRequests(t, tc.rows, tc.name) {
+				require.NoError(t, rm.commitmentQueue.Store(ctx, row))
+			}
+
+			remaining := tc.rows
+			for i := 0; i < 20 && remaining > 0; i++ {
+				prefetchUntil(t, rm, remaining-len(rm.deferredCommitments))
+				if (tc.rows == 2 && i == 1) || i == 4 {
+					// Allow the remaining rows and any existing branches to fit.
+					c.limit = 1 << 20
+				}
+				c.limitCounts = nil
+				c.staleAfterSplit = i == 0 || (tc.rows > 2 && i == 2)
+				number := api.NewBigIntFromUint64(uint64(i + 1))
+				require.NoError(t, rm.StartNewRound(ctx, number, uint64(1755000000+i)))
+				rm.roundWG.Wait()
+				if c.staleAfterSplit {
+					require.Equal(t, []uint64{uint64(remaining), uint64(remaining / 2)}, c.limitCounts)
+					require.Len(t, rm.GetCurrentRound().Commitments, remaining)
+					require.Empty(t, client.sent)
+					require.Empty(t, fatal)
+					continue
+				}
+				block := requireProposalAtBoundary(t, client.sent, fatal)
+				<-client.entered
+				proof := <-c.proofs
+				if tc.rows > 2 && i == 3 {
+					// The next round supersedes this proposal and keeps its deferred tail.
+					require.NoError(t, rm.AbandonDurableProposal(ctx, block))
+					rm.abandonSupersededRound(ctx, api.NewBigIntFromUint64(uint64(i+2)), uint64(1755000001+i))
+					continue
+				}
+				var err error
+				block.UnicityCertificate, err = testProofUC(number.Uint64(), number.Uint64(), block.RootHash)
+				require.NoError(t, err)
+				require.NoError(t, rm.FinalizeBlock(ctx, block))
+				remaining -= int(proof.Count)
+			}
+			require.Zero(t, remaining)
+			waiting, err := rm.commitmentQueue.CountUnprocessed(ctx)
+			require.NoError(t, err)
+			require.Zero(t, waiting)
+			require.Empty(t, rm.mongoStaged)
+		})
+	}
 }

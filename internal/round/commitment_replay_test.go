@@ -1,7 +1,6 @@
 package round
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -28,30 +27,12 @@ func TestMongoCommitmentReplaysAfterAbandonedProposal(t *testing.T) {
 	rm.commitmentQueue = queue
 	rm.config = &config.Config{}
 	rm.commitmentStream = make(chan *models.CertificationRequest, 128)
-	prefetchCtx, stopPrefetch := context.WithCancel(ctx)
-	t.Cleanup(stopPrefetch)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		rm.commitmentPrefetcher(prefetchCtx)
-	}()
-	delivered := make([]*models.CertificationRequest, 0, 2)
-	for len(delivered) < 2 {
-		select {
-		case c := <-rm.commitmentStream:
-			delivered = append(delivered, c)
-		case <-time.After(5 * time.Second):
-			stopPrefetch()
-			<-done
-			t.Fatal("Mongo prefetcher did not redeliver the commitment after resetting the cursor")
-		}
-	}
-	stopPrefetch()
-	<-done
-	require.Equal(t, delivered[0].ID, delivered[1].ID)
-
+	rm.prefetchMongoBatch(ctx)
+	require.Len(t, rm.commitmentStream, 1)
+	delivered := <-rm.commitmentStream
 	rm.startStatusRound(t, 1, 1000)
-	dropped, err := rm.processMiniBatch(ctx, delivered)
+	rm.currentRound.Commitments = []*models.CertificationRequest{delivered}
+	dropped, err := rm.processMiniBatch(ctx, rm.currentRound.Commitments)
 	require.NoError(t, err)
 	rm.resolveDroppedCommitments(ctx, dropped)
 	require.Len(t, rm.currentRound.PendingCommitments, 1)
@@ -60,12 +41,16 @@ func TestMongoCommitmentReplaysAfterAbandonedProposal(t *testing.T) {
 	block := models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test", root, nil, nil, 1000)
 	storeDurableProposalForCurrentRound(t, ctx, rm, block)
 
+	rm.prefetchMongoBatch(ctx)
+	rm.prefetchMongoBatch(ctx)
+	require.Empty(t, rm.commitmentStream)
+
 	// A second round can inherit the first round's leaf through a fork. At
 	// a different reference time the same request is a leaf modification.
 	fork, err := rm.currentRound.Snapshot.Fork(ctx)
 	require.NoError(t, err)
 	cp := newChildPrecollector(nil, rm.resolveDroppedCommitments, rm.logger, 10, rm.markProofsPending, "", nil)
-	copy := *delivered[1]
+	copy := *delivered
 	added, _, drops, err := cp.addBatch(ctx, fork, []*models.CertificationRequest{&copy}, 1001)
 	fork.Discard(ctx)
 	require.NoError(t, err)
@@ -77,16 +62,15 @@ func TestMongoCommitmentReplaysAfterAbandonedProposal(t *testing.T) {
 	require.NoError(t, rm.AbandonDurableProposal(ctx, block))
 	require.ErrorContains(t, setBlockFinalizingWithCertificate(ctx, storage, block), "abandoned")
 	require.ErrorContains(t, setBlockFinalizedWithCertificate(ctx, storage, block), "abandoned")
-	rm.currentRound.Snapshot.Discard(ctx)
+	rm.abandonSupersededRound(ctx, api.NewBigIntFromUint64(2), 1001)
 	record, err := storage.AggregatorRecordStorage().GetByStateID(ctx, commitment.StateID)
 	require.NoError(t, err)
 	require.Nil(t, record, "the abandoned proposal cannot answer a proof request")
 
-	// Read through a fresh cursor as on the next round, restart or leadership takeover.
-	replay, err := queue.GetUnprocessedBatch(ctx, 10)
-	require.NoError(t, err)
-	require.Len(t, replay, 1, "the accepted commitment must be available to certify again")
-	require.Equal(t, delivered[0].ID, replay[0].ID)
+	// The same prefetcher can now deliver the row to the next round.
+	prefetchUntil(t, rm, 1)
+	replay := []*models.CertificationRequest{<-rm.commitmentStream}
+	require.Equal(t, delivered.ID, replay[0].ID)
 
 	takeover := newStatusRM(t)
 	takeover.storage = storage

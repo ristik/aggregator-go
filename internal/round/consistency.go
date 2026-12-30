@@ -41,8 +41,15 @@ func (rm *RoundManager) buildProof(ctx context.Context, snapshot smtbackend.Snap
 
 // prepareProof runs before staging, resolving drops or forking the next round.
 // An oversized candidate is discarded and only a prefix is classified again.
-func (rm *RoundManager) prepareProof(ctx context.Context, round *Round, drops []commitmentDrop) ([]*models.CertificationRequest, []commitmentDrop, error) {
+func (rm *RoundManager) prepareProof(ctx context.Context, round *Round, drops []commitmentDrop) (tail []*models.CertificationRequest, acceptedDrops []commitmentDrop, err error) {
 	raw := round.Commitments
+	// On failure the caller still owns the entire batch, including any tail
+	// cut off while sizing the proof.
+	defer func() {
+		if err != nil {
+			round.Commitments = raw
+		}
+	}()
 	for {
 		root, err := round.Snapshot.RootHashRaw(ctx)
 		if err != nil {
