@@ -20,6 +20,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/events"
 	"github.com/unicitynetwork/aggregator-go/internal/ha/state"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
+	"github.com/unicitynetwork/aggregator-go/internal/metrics"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	testsharding "github.com/unicitynetwork/aggregator-go/internal/sharding"
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
@@ -558,9 +559,13 @@ func TestChildPrecollector_AdvanceRoundStagesOneShotHandoff(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 
+	updates := histogramSample(t, metrics.SMTAddLeavesDuration).GetSampleCount()
+	writes := histogramSample(t, metrics.ProposalStorageDuration).GetSampleCount()
 	result, err := cp.advance(api.NewBigIntFromUint64(12), 1755000000, bft.ProofMode{})
 	require.NoError(t, err)
 	require.True(t, result.recordsStaged)
+	require.Equal(t, updates+1, histogramSample(t, metrics.SMTAddLeavesDuration).GetSampleCount())
+	require.Equal(t, writes+1, histogramSample(t, metrics.ProposalStorageDuration).GetSampleCount())
 	require.Len(t, result.commitments, 5)
 	require.Len(t, result.leaves, 5)
 

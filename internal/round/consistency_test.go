@@ -6,8 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/unicitynetwork/aggregator-go/internal/bft"
+	"github.com/unicitynetwork/aggregator-go/internal/metrics"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
 	smtbackend "github.com/unicitynetwork/aggregator-go/internal/smt/backend"
@@ -114,6 +117,13 @@ func TestConsistencyProofPrecollectorPrefix(t *testing.T) {
 	require.EqualValues(t, 1, next.proof.Count)
 }
 
+func histogramSample(t *testing.T, h prometheus.Histogram) *dto.Histogram {
+	t.Helper()
+	m := &dto.Metric{}
+	require.NoError(t, h.Write(m))
+	return m.GetHistogram()
+}
+
 func TestConsistencyProofOrdinaryPrefix(t *testing.T) {
 	rm, client, fatal := newSameRoundTestManager(t, "test_consistency_ordinary_prefix")
 	c := &proofTestClient{ucLockClient: client, limit: 71, proofs: make(chan bft.ConsistencyProof, 1)}
@@ -123,9 +133,19 @@ func TestConsistencyProofOrdinaryPrefix(t *testing.T) {
 	second := testutil.CreateTestCertificationRequest(t, "second")
 	rm.commitmentStream <- first
 	rm.commitmentStream <- second
+	builds := histogramSample(t, metrics.SMTConsistencyProofBuildDuration).GetSampleCount()
+	sizes := histogramSample(t, metrics.SMTConsistencyProofSize)
+	collections := histogramSample(t, metrics.RoundCollectionDuration).GetSampleCount()
+	writes := histogramSample(t, metrics.ProposalStorageDuration).GetSampleCount()
 	require.NoError(t, rm.StartNewRound(t.Context(), api.NewBigIntFromUint64(1), 1755000000))
 	block := requireProposalAtBoundary(t, client.sent, fatal)
 	require.Len(t, (<-c.proofs).Bytes, 71)
+	require.Equal(t, builds+2, histogramSample(t, metrics.SMTConsistencyProofBuildDuration).GetSampleCount())
+	encoded := histogramSample(t, metrics.SMTConsistencyProofSize)
+	require.Equal(t, sizes.GetSampleCount()+1, encoded.GetSampleCount())
+	require.Equal(t, sizes.GetSampleSum()+71, encoded.GetSampleSum())
+	require.Equal(t, collections+1, histogramSample(t, metrics.RoundCollectionDuration).GetSampleCount())
+	require.Equal(t, writes+1, histogramSample(t, metrics.ProposalStorageDuration).GetSampleCount())
 	require.Equal(t, []*models.CertificationRequest{first}, rm.GetCurrentRound().Commitments)
 	require.Equal(t, []*models.CertificationRequest{second}, rm.deferredCommitments)
 	records, err := loadAggregatorRecordsForBlockAnyFinalization(t.Context(), rm.storage, block)

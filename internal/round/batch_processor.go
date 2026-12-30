@@ -1160,6 +1160,8 @@ func (rm *RoundManager) storeProposedBlockAndRecords(
 	block.Finalized = false
 	block.Status = models.FinalityStatusProposed
 
+	start := time.Now()
+	defer func() { metrics.ProposalStorageDuration.Observe(time.Since(start).Seconds()) }()
 	return rm.storage.WithTransaction(ctx, func(txCtx context.Context) error {
 		if replaceOlder {
 			old, err := getBlockAnyFinalization(txCtx, rm.storage, block.Index)

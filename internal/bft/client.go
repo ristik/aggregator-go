@@ -1991,6 +1991,8 @@ func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, block *mod
 
 // submit hands the signed request to the root nodes of the committee of luc.
 func (c *BFTClientImpl) submit(ctx context.Context, req *certification.BlockCertificationRequest, luc *types.UnicityCertificate) error {
+	start := time.Now()
+	defer func() { metrics.BFTCertificationSendDuration.Observe(time.Since(start).Seconds()) }()
 	deliver := c.deliver
 	if deliver != nil {
 		return deliver(ctx, req, luc)

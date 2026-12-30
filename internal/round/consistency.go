@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/unicitynetwork/aggregator-go/internal/bft"
+	"github.com/unicitynetwork/aggregator-go/internal/metrics"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	smtbackend "github.com/unicitynetwork/aggregator-go/internal/smt/backend"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
@@ -35,7 +37,12 @@ func (rm *RoundManager) buildProof(ctx context.Context, snapshot smtbackend.Snap
 	if err != nil {
 		return bft.ConsistencyProof{}, err
 	}
+	start := time.Now()
 	envelope, err := snapshot.ConsistencyProof(ctx, pairs, referenceTime, limit)
+	metrics.SMTConsistencyProofBuildDuration.Observe(time.Since(start).Seconds())
+	if err == nil {
+		metrics.SMTConsistencyProofSize.Observe(float64(len(envelope)))
+	}
 	return bft.ConsistencyProof{Mode: mode, Bytes: envelope, Count: count}, err
 }
 

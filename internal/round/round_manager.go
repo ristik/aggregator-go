@@ -971,7 +971,8 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 			collectDuration = 200 * time.Millisecond
 		}
 		miniBatchSize := rm.collectMiniBatchSize()
-		deadline := time.Now().Add(collectDuration)
+		collectStart := time.Now()
+		deadline := collectStart.Add(collectDuration)
 		flushCalls := 0
 		flushAdded := 0
 		var flushTotal time.Duration
@@ -1062,6 +1063,7 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 				return err
 			}
 		}
+		metrics.RoundCollectionDuration.Observe((time.Since(collectStart) - flushTotal).Seconds())
 		if round.proof.Mode.Enabled {
 			tail, acceptedDrops, err := rm.prepareProof(ctx, round, append(proofDrops, dropped...))
 			if err != nil {
@@ -1214,10 +1216,14 @@ func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
 	}
 	rm.streamMutex.Unlock()
 
+	readStart := time.Now()
 	rows, _, err := rm.commitmentQueue.GetUnprocessedBatchWithCursor(ctx, cursor, min(space-50, 500))
 	if err != nil {
 		rm.logger.WithContext(ctx).Error("Failed to fetch commitments", "error", err.Error())
 		return
+	}
+	if len(rows) > 0 {
+		metrics.MongoPrefetchDuration.Observe(time.Since(readStart).Seconds())
 	}
 	if len(rows) == 0 && !rescan {
 		if cursor == "" {
