@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/unicitynetwork/bft-go-base/types"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 
 	"github.com/unicitynetwork/aggregator-go/internal/bft"
 	"github.com/unicitynetwork/aggregator-go/internal/config"
@@ -159,7 +160,9 @@ type RoundManager struct {
 	// Streaming support
 	commitmentStream chan *models.CertificationRequest
 	streamMutex      sync.RWMutex
-	lastFetchedID    string             // Cursor for MongoDB pagination
+	lastFetchedID    string
+	mongoStaged      map[primitive.ObjectID]*models.CertificationRequest
+	mongoRevision    uint64
 	prefetchCancel   context.CancelFunc // Cancel function for running streamer/prefetcher
 	prefetchDone     chan struct{}
 
@@ -701,6 +704,7 @@ func (rm *RoundManager) startNewRound(
 			rm.roundMutex.Unlock()
 			if snapshot != nil {
 				snapshot.Discard(ctx)
+				rm.releaseMongo(commitments...)
 			}
 			if shouldRetry {
 				rm.logger.WithContext(ctx).Info("Retrying existing round proposal",
@@ -718,6 +722,7 @@ func (rm *RoundManager) startNewRound(
 			rm.roundMutex.Unlock()
 			if snapshot != nil {
 				snapshot.Discard(ctx)
+				rm.releaseMongo(commitments...)
 			}
 			rm.logger.WithContext(ctx).Info("Skipping stale round start",
 				"roundNumber", roundNumber.String(),
@@ -899,6 +904,8 @@ func (rm *RoundManager) abandonSupersededRoundLocked(roundNumber *api.BigInt, re
 	resetPendingSweep := unresolved &&
 		(len(rm.currentRound.PendingCommitments) > 0 || len(rm.currentRound.Commitments) > 0)
 	if resetPendingSweep {
+		rm.releaseMongo(rm.currentRound.Commitments...)
+		rm.releaseMongo(rm.currentRound.PendingCommitments...)
 		rm.clearProofsPending(rm.currentRound.Commitments)
 		rm.clearProofsPending(rm.currentRound.PendingCommitments)
 	}
@@ -931,6 +938,7 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 		// cannot both discard it; whichever nils it first owns the discard.
 		rm.roundMutex.Lock()
 		snapshot := round.Snapshot
+		rm.releaseMongo(round.Commitments...)
 		round.Snapshot = nil
 		rm.roundMutex.Unlock()
 		if snapshot != nil {
@@ -1171,79 +1179,77 @@ func (rm *RoundManager) commitmentPrefetcher(ctx context.Context) {
 			rm.logger.WithContext(ctx).Info("Commitment prefetcher context cancelled")
 			return
 		case <-ticker.C:
-			// Check channel space - be conservative to avoid race conditions
-			channelSpace := cap(rm.commitmentStream) - len(rm.commitmentStream)
+			rm.prefetchMongoBatch(ctx)
+		}
+	}
+}
 
-			if channelSpace > 100 { // Only fetch if we have reasonable space
-				// Get current cursor
-				rm.streamMutex.RLock()
-				cursor := rm.lastFetchedID
-				rm.streamMutex.RUnlock()
+// Mongo keeps rows unprocessed until certification. Track deliveries across
+// the stream, proof tails, precollection and proposal until their owner releases them.
+func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
+	space := cap(rm.commitmentStream) - len(rm.commitmentStream)
+	if space <= 100 {
+		return
+	}
+	rm.streamMutex.RLock()
+	cursor, revision := rm.lastFetchedID, rm.mongoRevision
+	rm.streamMutex.RUnlock()
 
-				// Fetch only what we can fit, with some buffer for concurrent consumption
-				// Fetch smaller batches to avoid overwhelming the channel
-				fetchSize := min(channelSpace-50, 500) // Smaller batches, leave buffer
-				if fetchSize <= 0 {
-					continue
-				}
+	rows, _, err := rm.commitmentQueue.GetUnprocessedBatchWithCursor(ctx, cursor, min(space-50, 500))
+	if err != nil {
+		rm.logger.WithContext(ctx).Error("Failed to fetch commitments", "error", err.Error())
+		return
+	}
+	if len(rows) == 0 {
+		if cursor == "" {
+			return
+		}
+		// A late insert or a reopened row may sort before the cursor.
+		count, err := rm.commitmentQueue.CountUnprocessed(ctx)
+		if err != nil {
+			return
+		}
+		rm.streamMutex.Lock()
+		if count > int64(len(rm.mongoStaged)) {
+			rm.lastFetchedID = ""
+		}
+		rm.streamMutex.Unlock()
+		return
+	}
 
-				// Fetch batch using cursor
-				commitments, _, err := rm.commitmentQueue.GetUnprocessedBatchWithCursor(ctx, cursor, fetchSize)
-				if err != nil {
-					rm.logger.WithContext(ctx).Error("Failed to fetch commitments", "error", err.Error())
-					continue
-				}
-
-				// If we got no commitments and have a cursor, reset it to check for new ones
-				if len(commitments) == 0 && cursor != "" {
-					// Check if there are actually unprocessed commitments
-					unprocessedCount, _ := rm.commitmentQueue.CountUnprocessed(ctx)
-					if unprocessedCount > 0 {
-						rm.logger.WithContext(ctx).Info("Resetting cursor to fetch new commitments",
-							"unprocessedCount", unprocessedCount,
-							"oldCursor", cursor)
-						rm.streamMutex.Lock()
-						rm.lastFetchedID = ""
-						rm.streamMutex.Unlock()
-						continue // Try again with reset cursor
-					}
-				}
-
-				// Push to channel
-				addedCount := 0
-				lastAddedIdx := -1
-				for i, commitment := range commitments {
-					select {
-					case rm.commitmentStream <- commitment:
-						addedCount++
-						lastAddedIdx = i
-					case <-ctx.Done():
-						return
-					default:
-						// Channel full, stop trying to add more
-						goto DonePushing
-					}
-				}
-			DonePushing:
-
-				// Update cursor based on what we actually added
-				if lastAddedIdx >= 0 {
-					// Update cursor to the last successfully added commitment
-					rm.streamMutex.Lock()
-					rm.lastFetchedID = commitments[lastAddedIdx].ID.Hex()
-					rm.streamMutex.Unlock()
-				}
-				// If we couldn't add ANY commitments (lastAddedIdx = -1),
-				// we keep the cursor unchanged so we'll retry these same commitments
-
-				if len(commitments) > 0 {
-					rm.logger.WithContext(ctx).Debug("Prefetched commitments",
-						"fetched", len(commitments),
-						"added", addedCount,
-						"skipped", len(commitments)-addedCount,
-						"channelSize", len(rm.commitmentStream))
-				}
+	rm.streamMutex.Lock()
+	defer rm.streamMutex.Unlock()
+	// A concurrent acknowledgement or discard may have retired a row in this read.
+	if revision != rm.mongoRevision {
+		return
+	}
+	if rm.mongoStaged == nil {
+		rm.mongoStaged = make(map[primitive.ObjectID]*models.CertificationRequest)
+	}
+	for _, row := range rows {
+		if _, staged := rm.mongoStaged[row.ID]; !staged {
+			select {
+			case rm.commitmentStream <- row:
+				rm.mongoStaged[row.ID] = row
+			case <-ctx.Done():
+				return
+			default:
+				return
 			}
+		}
+		// Advance over previously staged rows too, so a rescan can reach late inserts.
+		rm.lastFetchedID = row.ID.Hex()
+	}
+}
+
+func (rm *RoundManager) releaseMongo(requests ...*models.CertificationRequest) {
+	rm.streamMutex.Lock()
+	defer rm.streamMutex.Unlock()
+	for _, request := range requests {
+		// A superseded worker can finish after the row has been delivered again.
+		if rm.mongoStaged[request.ID] == request {
+			delete(rm.mongoStaged, request.ID)
+			rm.mongoRevision++
 		}
 	}
 }
@@ -1595,6 +1601,13 @@ func (rm *RoundManager) Deactivate(ctx context.Context) error {
 	rm.roundWG.Wait()
 
 	rm.roundMutex.Lock()
+	if rm.config != nil && !rm.config.Storage.UseRedisForCommitments {
+		rm.drainCommitmentStream()
+		rm.streamMutex.Lock()
+		rm.mongoStaged = nil
+		rm.streamMutex.Unlock()
+		rm.deferredCommitments = nil
+	}
 	rm.currentRound = nil
 	rm.roundMutex.Unlock()
 	rm.clearProofPending()

@@ -292,6 +292,7 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 				nextRound := api.NewBigInt(nextRoundNumber)
 				if err := preResult.snapshot.SetCommitTarget(ctx, rm.smtBackend); err != nil {
 					preResult.snapshot.Discard(ctx)
+					rm.releaseMongo(preResult.commitments...)
 					rm.logger.WithContext(ctx).Error("Failed to set precollector commit target.", "error", err.Error())
 					return err
 				}
@@ -599,6 +600,7 @@ func (rm *RoundManager) reconcileRecoveredFinalization(ctx context.Context, reco
 		rm.currentRound.Number != nil &&
 		rm.currentRound.Number.Cmp(blockNumber.Int) == 0 {
 		rm.currentRound.Block = recoveryResult.Block
+		rm.releaseMongo(rm.currentRound.PendingCommitments...)
 	}
 	rm.roundMutex.Unlock()
 
@@ -1198,6 +1200,7 @@ func (rm *RoundManager) clearFinalizedRound(round *Round, block *models.Block) {
 	defer rm.roundMutex.Unlock()
 	if rm.currentRound == round {
 		rm.currentRound.Block = block
+		rm.releaseMongo(round.PendingCommitments...)
 		rm.currentRound.PendingRootHash = nil
 		rm.currentRound.PendingLeaves = nil
 		rm.currentRound.PendingCommitments = nil

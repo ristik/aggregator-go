@@ -18,25 +18,33 @@ import (
 // object on each read and signal each poll so the test need not sleep.
 type waitingQueue struct {
 	resetRecordingCommitmentQueue
-	row *models.CertificationRequest
+	rows  []*models.CertificationRequest
 	polls chan struct{}
 }
 
 func (q *waitingQueue) GetUnprocessedBatchWithCursor(ctx context.Context, cursor string, _ int) ([]*models.CertificationRequest, string, error) {
-	select {
-	case q.polls <- struct{}{}:
-	case <-ctx.Done():
-		return nil, "", ctx.Err()
+	if q.polls != nil {
+		select {
+		case q.polls <- struct{}{}:
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
 	}
-	if cursor != "" {
+	var rows []*models.CertificationRequest
+	for _, row := range q.rows {
+		if row.ID.Hex() > cursor {
+			copy := *row
+			rows = append(rows, &copy)
+		}
+	}
+	if len(rows) == 0 {
 		return nil, "", nil
 	}
-	copy := *q.row
-	return []*models.CertificationRequest{&copy}, copy.ID.Hex(), nil
+	return rows, rows[len(rows)-1].ID.Hex(), nil
 }
 
 func (q *waitingQueue) CountUnprocessed(context.Context) (int64, error) {
-	return 1, nil
+	return int64(len(q.rows)), nil
 }
 
 func TestPrefetchWaitingCommitment(t *testing.T) {
@@ -45,7 +53,7 @@ func TestPrefetchWaitingCommitment(t *testing.T) {
 	rm.commitmentStream = make(chan *models.CertificationRequest, 128)
 	row := testutil.CreateTestCertificationRequest(t, "waiting")
 	row.ID = primitive.NewObjectID()
-	queue := &waitingQueue{row: row, polls: make(chan struct{})}
+	queue := &waitingQueue{rows: []*models.CertificationRequest{row}, polls: make(chan struct{})}
 	rm.commitmentQueue = queue
 	rm.startCommitmentPrefetcher(t.Context())
 	t.Cleanup(rm.stopCommitmentPrefetcher)
@@ -81,4 +89,23 @@ func TestPrefetchWaitingCommitment(t *testing.T) {
 	}
 	require.Len(t, rm.commitmentStream, 1, "after a skipped round")
 	require.Equal(t, row.ID, (<-rm.commitmentStream).ID)
+}
+
+func TestPrefetchLateInsertBehindCursor(t *testing.T) {
+	rm := newStatusRM(t)
+	rm.commitmentStream = make(chan *models.CertificationRequest, 128)
+	first := testutil.CreateTestCertificationRequest(t, "first")
+	first.ID = primitive.NewObjectID()
+	queue := &waitingQueue{rows: []*models.CertificationRequest{first}}
+	rm.commitmentQueue = queue
+	rm.prefetchMongoBatch(t.Context())
+
+	late := testutil.CreateTestCertificationRequest(t, "late")
+	late.ID = primitive.NewObjectIDFromTimestamp(first.ID.Timestamp().Add(-time.Second))
+	queue.rows = []*models.CertificationRequest{late, first}
+	rm.prefetchMongoBatch(t.Context())
+	rm.prefetchMongoBatch(t.Context())
+	require.Len(t, rm.commitmentStream, 2)
+	require.Equal(t, first.ID, (<-rm.commitmentStream).ID)
+	require.Equal(t, late.ID, (<-rm.commitmentStream).ID)
 }

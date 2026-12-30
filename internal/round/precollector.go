@@ -161,6 +161,9 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 	cp.initial = nil
 
 	defer func() {
+		if cp.manager != nil {
+			cp.manager.releaseMongo(commitments...)
+		}
 		if snapshot != nil {
 			snapshot.Discard(ctx)
 		}
