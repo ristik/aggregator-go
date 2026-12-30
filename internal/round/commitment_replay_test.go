@@ -69,7 +69,6 @@ func TestMongoCommitmentReplaysAfterAbandonedProposal(t *testing.T) {
 
 	// The same prefetcher can now deliver the row to the next round.
 	rm.prefetchMongoBatch(ctx)
-	rm.prefetchMongoBatch(ctx)
 	require.Len(t, rm.commitmentStream, 1)
 	replay := []*models.CertificationRequest{<-rm.commitmentStream}
 	require.Equal(t, delivered.ID, replay[0].ID)

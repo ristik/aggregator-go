@@ -158,3 +158,44 @@ func TestPrefetchDeliveryExpiresOnce(t *testing.T) {
 	require.Len(t, rm.currentRound.PendingCommitments, 1)
 	require.Len(t, rm.currentRound.PendingLeaves, 1)
 }
+
+func TestPrefetchRevisitsOlderRowsDuringTraffic(t *testing.T) {
+	ctx := t.Context()
+	rm := newStatusRM(t)
+	rm.commitmentStream = make(chan *models.CertificationRequest, 128)
+	queue := &waitingQueue{}
+	rm.commitmentQueue = queue
+	newRow := func(offset int) *models.CertificationRequest {
+		row := testutil.CreateTestCertificationRequest(t, "traffic")
+		row.ID = primitive.NewObjectIDFromTimestamp(time.Unix(1000+int64(offset), 0))
+		return row
+	}
+	first := newRow(1)
+	queue.rows = append(queue.rows, first)
+	rm.prefetchMongoBatch(ctx)
+	delivery := <-rm.commitmentStream
+
+	late := newRow(0)
+	queue.rows = append([]*models.CertificationRequest{late}, queue.rows...)
+	for i := 2; i <= 4; i++ {
+		newer := newRow(i)
+		queue.rows = append(queue.rows, newer)
+		rm.prefetchMongoBatch(ctx)
+		require.Len(t, rm.commitmentStream, 1)
+		require.Equal(t, newer.ID, (<-rm.commitmentStream).ID)
+	}
+
+	rm.sweepMongoDeliveries(ctx, rm.nextMongoSweep)
+	queue.rows = append(queue.rows, newRow(5))
+	rm.prefetchMongoBatch(ctx)
+	require.Len(t, rm.commitmentStream, 2)
+	require.Equal(t, late.ID, (<-rm.commitmentStream).ID)
+	require.Equal(t, queue.rows[5].ID, (<-rm.commitmentStream).ID)
+
+	rm.releaseMongo(delivery)
+	queue.rows = append(queue.rows, newRow(6))
+	rm.prefetchMongoBatch(ctx)
+	require.Len(t, rm.commitmentStream, 2)
+	require.Equal(t, first.ID, (<-rm.commitmentStream).ID)
+	require.Equal(t, queue.rows[6].ID, (<-rm.commitmentStream).ID)
+}

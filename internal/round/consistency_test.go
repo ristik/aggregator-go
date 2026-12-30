@@ -199,11 +199,7 @@ func TestMongoProofSplitReplay(t *testing.T) {
 			remaining := tc.rows
 			for i := 0; i < 20 && remaining > 0; i++ {
 				rm.prefetchMongoBatch(ctx)
-				if i == 1 || i == 4 {
-					// Collect the rows released by the previous round.
-					rm.prefetchMongoBatch(ctx)
-				}
-				if tc.rows == 2 && i == 1 || i == 4 {
+				if (tc.rows == 2 && i == 1) || i == 4 {
 					// Allow the remaining rows and any existing branches to fit.
 					c.limit = 1 << 20
 				}

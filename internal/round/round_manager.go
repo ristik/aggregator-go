@@ -1251,7 +1251,7 @@ func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
 	}
 }
 
-// Check outstanding deliveries once a second, even while newer rows keep arriving.
+// Revisit older IDs once a second, even while newer rows keep arriving.
 func (rm *RoundManager) sweepMongoDeliveries(ctx context.Context, now time.Time) {
 	rm.streamMutex.Lock()
 	if now.Before(rm.nextMongoSweep) {
@@ -1259,11 +1259,11 @@ func (rm *RoundManager) sweepMongoDeliveries(ctx context.Context, now time.Time)
 		return
 	}
 	rm.nextMongoSweep = now.Add(time.Second)
+	rm.lastFetchedID = ""
 	var expired []primitive.ObjectID
 	for id, delivery := range rm.mongoStaged {
 		if now.Sub(delivery.stagedAt) > mongoDeliveryLifetime {
 			delete(rm.mongoStaged, id)
-			rm.lastFetchedID = ""
 			rm.mongoRevision++
 			expired = append(expired, id)
 		}
@@ -1282,6 +1282,8 @@ func (rm *RoundManager) releaseMongo(requests ...*models.CertificationRequest) {
 		// A superseded worker can finish after the row has been delivered again.
 		if rm.mongoStaged[request.ID].request == request {
 			delete(rm.mongoStaged, request.ID)
+			// A retry can sort behind the cursor even when new rows keep arriving.
+			rm.lastFetchedID = ""
 			rm.mongoRevision++
 		}
 	}
