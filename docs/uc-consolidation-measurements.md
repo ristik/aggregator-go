@@ -384,6 +384,14 @@ Every proof of every served batch is verified against its own request with the f
 - **shard-side finalization = UC received to block stored and SMT snapshot committed** (`aggregator_round_finalization_duration_seconds`): pure shard-side work after the certificate arrives.
 - **root wait = BFT request sent to UC received** (`aggregator_bft_certification_duration_seconds`): **not a measure of certification cost.** The timestamp is taken immediately before the request is sent, and the root certifies on its round boundaries; if shard-side work delays the request, it reaches the root later in the round and this wait *shrinks*. It is reported only as a labelled component (an earlier revision presented it as the certification latency and misread its systematic decrease under load as drift).
 
+**Round phase histograms.** For a direct BFT shard, `aggregator_round_preparation_duration_seconds` runs from round start to a durable proposal ready for submission. It includes these phases.
+
+- `aggregator_round_collection_duration_seconds` measures ordinary stream collection, including idle time and excluding mini-batch processing. Precollected snapshots bypass this step. With MongoDB, `aggregator_mongo_prefetch_duration_seconds` measures cursor reads and decoding for nonempty pages. Prefetch runs concurrently and can span rounds.
+- `aggregator_smt_addleaves_duration_seconds` measures each tree update. `aggregator_smt_consistency_proof_build_duration_seconds` measures each build and encode attempt, including oversized candidates and replay. `aggregator_smt_consistency_proof_size_bytes` records the encoded envelope once per successful build. Disabled proofs produce no samples.
+- `aggregator_proposal_storage_duration_seconds` measures each transaction storing the proposed block and records, including replacement attempts. Finalization writes fall within `aggregator_round_finalization_duration_seconds`, alongside `aggregator_smt_commit_duration_seconds`.
+
+`aggregator_bft_certification_send_duration_seconds` measures each signed submission to the root committee, including retries and failures. It overlaps the BFT certification interval described above. For a single successful attempt, subtract the send time from that interval to estimate the remaining wait, which also includes local request preparation and response handling. Use histogram count and sum deltas over the same window. Several mini-batches or attempts can belong to one round.
+
 ### 5.1 Default limits (16 retained views, 8 concurrent batches, 5 s lease), memory SMT backend
 
 5 interleaved cycles (baseline/loaded order alternates). Values: median (min-max over cycles).

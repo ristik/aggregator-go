@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	cmdbft "github.com/unicitynetwork/bft-core/cli/ubft/cmd"
 	"github.com/unicitynetwork/bft-core/core/network/protocol/certification"
@@ -17,6 +18,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/events"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
+	"github.com/unicitynetwork/aggregator-go/internal/metrics"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial"
 	"github.com/unicitynetwork/aggregator-go/internal/trustbase/utb/utbtest"
@@ -1822,7 +1824,12 @@ func TestConsistencyProofSignedAndResent(t *testing.T) {
 		return nil
 	}
 	tr := &certification.TechnicalRecord{Epoch: 1, Round: 12}
+	before := &dto.Metric{}
+	require.NoError(t, metrics.BFTCertificationSendDuration.Write(before))
 	require.True(t, c.resubmitPendingLocked(t.Context(), uc, uc, tr))
+	after := &dto.Metric{}
+	require.NoError(t, metrics.BFTCertificationSendDuration.Write(after))
+	require.Equal(t, before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
 	uc.UnicitySeal.Timestamp++
 	require.False(t, c.resubmitPendingLocked(t.Context(), uc, uc, tr))
 	require.NoError(t, c.setProofConfig(&types.PartitionDescriptionRecord{Epoch: 2}, "certificate"))

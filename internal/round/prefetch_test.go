@@ -120,7 +120,10 @@ func TestPrefetchLateInsertBehindCursor(t *testing.T) {
 	first.ID = primitive.NewObjectID()
 	queue := &waitingQueue{rows: []*models.CertificationRequest{first}}
 	rm.commitmentQueue = queue
+	reads := histogramSample(t, metrics.MongoPrefetchDuration).GetSampleCount()
 	rm.prefetchMongoBatch(t.Context())
+	rm.prefetchMongoBatch(t.Context())
+	require.Equal(t, reads+1, histogramSample(t, metrics.MongoPrefetchDuration).GetSampleCount())
 
 	late := testutil.CreateTestCertificationRequest(t, "late")
 	late.ID = primitive.NewObjectIDFromTimestamp(first.ID.Timestamp().Add(-time.Second))

@@ -162,6 +162,14 @@ var (
 		getCommitmentQueueBacklog,
 	)
 
+	MongoPrefetchDuration = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "aggregator_mongo_prefetch_duration_seconds",
+			Help:    "MongoDB cursor read and decode time per nonempty prefetch batch.",
+			Buckets: prometheus.DefBuckets,
+		},
+	)
+
 	MongoPrefetchExpirationsTotal = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Name: "aggregator_mongo_prefetch_expirations_total",
@@ -216,6 +224,14 @@ var (
 	// never admitted and must not be counted.
 	DeadlineOriginExplicit        = CertificationRequestsByDeadline.WithLabelValues("explicit")
 	DeadlineOriginServiceAssigned = CertificationRequestsByDeadline.WithLabelValues("service_assigned")
+
+	BFTCertificationSendDuration = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "aggregator_bft_certification_send_duration_seconds",
+			Help:    "Time to submit a signed certification request to the root committee, including retries and failed attempts.",
+			Buckets: prometheus.DefBuckets,
+		},
+	)
 
 	BFTCertificationDuration = promauto.NewHistogram(
 		prometheus.HistogramOpts{
@@ -343,10 +359,26 @@ var (
 		},
 	)
 
+	RoundCollectionDuration = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "aggregator_round_collection_duration_seconds",
+			Help:    "Time collecting commitments from the stream, excluding mini-batch processing and proof construction.",
+			Buckets: prometheus.DefBuckets,
+		},
+	)
+
+	ProposalStorageDuration = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "aggregator_proposal_storage_duration_seconds",
+			Help:    "Time per durable proposal transaction storing the block and its records.",
+			Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 20},
+		},
+	)
+
 	RoundPreparationDuration = promauto.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:    "aggregator_round_preparation_duration_seconds",
-			Help:    "Standalone/parent: time from round start to BFT proposal sent.",
+			Help:    "Standalone/BFT shard/parent: time from round start to proposal ready for submission.",
 			Buckets: []float64{.05, .1, .25, .5, 1, 2.5, 5, 10},
 		},
 	)
@@ -420,6 +452,22 @@ var (
 		prometheus.CounterOpts{
 			Name: "aggregator_parent_proof_errors_total",
 			Help: "Child: parent proof timeouts and errors.",
+		},
+	)
+
+	SMTConsistencyProofBuildDuration = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "aggregator_smt_consistency_proof_build_duration_seconds",
+			Help:    "Time per consistency proof construction and encoding attempt, including oversized candidates and replay.",
+			Buckets: prometheus.DefBuckets,
+		},
+	)
+
+	SMTConsistencyProofSize = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "aggregator_smt_consistency_proof_size_bytes",
+			Help:    "Encoded consistency proof size in bytes per successful build.",
+			Buckets: prometheus.ExponentialBuckets(4, 2, 23),
 		},
 	)
 
