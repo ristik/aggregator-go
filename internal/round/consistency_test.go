@@ -198,7 +198,7 @@ func TestMongoProofSplitReplay(t *testing.T) {
 
 			remaining := tc.rows
 			for i := 0; i < 20 && remaining > 0; i++ {
-				rm.prefetchMongoBatch(ctx)
+				prefetchUntil(t, rm, remaining-len(rm.deferredCommitments))
 				if (tc.rows == 2 && i == 1) || i == 4 {
 					// Allow the remaining rows and any existing branches to fit.
 					c.limit = 1 << 20
@@ -221,6 +221,7 @@ func TestMongoProofSplitReplay(t *testing.T) {
 				if tc.rows > 2 && i == 3 {
 					// The next round supersedes this proposal and keeps its deferred tail.
 					require.NoError(t, rm.AbandonDurableProposal(ctx, block))
+					rm.abandonSupersededRound(ctx, api.NewBigIntFromUint64(uint64(i+2)), uint64(1755000001+i))
 					continue
 				}
 				var err error

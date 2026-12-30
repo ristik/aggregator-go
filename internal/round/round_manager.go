@@ -168,6 +168,9 @@ type RoundManager struct {
 	commitmentStream chan *models.CertificationRequest
 	streamMutex      sync.RWMutex
 	lastFetchedID    string
+	rescanID         string
+	rescanDue        bool
+	mongoPolls       uint64
 	mongoStaged      map[primitive.ObjectID]mongoDelivery
 	nextMongoSweep   time.Time
 	mongoRevision    uint64
@@ -1200,16 +1203,23 @@ func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
 	if space <= 100 {
 		return
 	}
-	rm.streamMutex.RLock()
+	rm.streamMutex.Lock()
+	rm.mongoPolls++
+	// Reserve every tenth poll for earlier IDs. When the forward scan is idle
+	// and rows are waiting, alternate between new arrivals and the rescan.
+	rescan := rm.lastFetchedID != "" && (rm.mongoPolls%10 == 0 || (rm.rescanDue && rm.mongoPolls%2 == 0))
 	cursor, revision := rm.lastFetchedID, rm.mongoRevision
-	rm.streamMutex.RUnlock()
+	if rescan {
+		cursor = rm.rescanID
+	}
+	rm.streamMutex.Unlock()
 
 	rows, _, err := rm.commitmentQueue.GetUnprocessedBatchWithCursor(ctx, cursor, min(space-50, 500))
 	if err != nil {
 		rm.logger.WithContext(ctx).Error("Failed to fetch commitments", "error", err.Error())
 		return
 	}
-	if len(rows) == 0 {
+	if len(rows) == 0 && !rescan {
 		if cursor == "" {
 			return
 		}
@@ -1219,9 +1229,7 @@ func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
 			return
 		}
 		rm.streamMutex.Lock()
-		if count > int64(len(rm.mongoStaged)) {
-			rm.lastFetchedID = ""
-		}
+		rm.rescanDue = count > int64(len(rm.mongoStaged))
 		rm.streamMutex.Unlock()
 		return
 	}
@@ -1236,6 +1244,10 @@ func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
 		rm.mongoStaged = make(map[primitive.ObjectID]mongoDelivery)
 	}
 	for _, row := range rows {
+		id := row.ID.Hex()
+		if rescan && id > rm.lastFetchedID {
+			break
+		}
 		if _, staged := rm.mongoStaged[row.ID]; !staged {
 			select {
 			case rm.commitmentStream <- row:
@@ -1246,12 +1258,21 @@ func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
 				return
 			}
 		}
-		// Advance over previously staged rows too, so a rescan can reach late inserts.
-		rm.lastFetchedID = row.ID.Hex()
+		// Advance over staged rows as well as newly delivered ones.
+		if rescan {
+			rm.rescanID = id
+		} else {
+			rm.lastFetchedID = id
+			rm.rescanDue = false
+		}
+	}
+	if rescan && (len(rows) == 0 || rows[len(rows)-1].ID.Hex() >= rm.lastFetchedID) {
+		rm.rescanID = ""
+		rm.rescanDue = false
 	}
 }
 
-// Revisit older IDs once a second, even while newer rows keep arriving.
+// Check tracking lifetimes once a second, even while newer rows keep arriving.
 func (rm *RoundManager) sweepMongoDeliveries(ctx context.Context, now time.Time) {
 	rm.streamMutex.Lock()
 	if now.Before(rm.nextMongoSweep) {
@@ -1259,19 +1280,18 @@ func (rm *RoundManager) sweepMongoDeliveries(ctx context.Context, now time.Time)
 		return
 	}
 	rm.nextMongoSweep = now.Add(time.Second)
-	rm.lastFetchedID = ""
-	var expired []primitive.ObjectID
+	expired := 0
 	for id, delivery := range rm.mongoStaged {
 		if now.Sub(delivery.stagedAt) > mongoDeliveryLifetime {
 			delete(rm.mongoStaged, id)
 			rm.mongoRevision++
-			expired = append(expired, id)
+			expired++
 		}
 	}
 	rm.streamMutex.Unlock()
-	for _, id := range expired {
-		metrics.MongoPrefetchExpirationsTotal.Inc()
-		rm.logger.WithContext(ctx).Warn("MongoDB delivery eligible for retry", "id", id.Hex(), "lifetime", mongoDeliveryLifetime)
+	if expired > 0 {
+		metrics.MongoPrefetchExpirationsTotal.Add(float64(expired))
+		rm.logger.WithContext(ctx).Warn("MongoDB deliveries eligible for retry", "count", expired, "lifetime", mongoDeliveryLifetime)
 	}
 }
 
@@ -1282,8 +1302,6 @@ func (rm *RoundManager) releaseMongo(requests ...*models.CertificationRequest) {
 		// A superseded worker can finish after the row has been delivered again.
 		if rm.mongoStaged[request.ID].request == request {
 			delete(rm.mongoStaged, request.ID)
-			// A retry can sort behind the cursor even when new rows keep arriving.
-			rm.lastFetchedID = ""
 			rm.mongoRevision++
 		}
 	}
@@ -1915,6 +1933,9 @@ func (rm *RoundManager) startCommitmentPrefetcher(ctx context.Context) {
 	} else {
 		rm.logger.WithContext(ctx).Info("Starting MongoDB commitment prefetcher")
 		rm.lastFetchedID = ""
+		rm.rescanID = ""
+		rm.rescanDue = false
+		rm.mongoPolls = 0
 		rm.wg.Go(func() {
 			defer close(done)
 			rm.commitmentPrefetcher(prefetcherCtx)
