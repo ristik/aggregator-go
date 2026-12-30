@@ -162,6 +162,13 @@ var (
 		getCommitmentQueueBacklog,
 	)
 
+	MongoPrefetchExpirationsTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "aggregator_mongo_prefetch_expirations_total",
+			Help: "MongoDB deliveries released for retry after reaching the local tracking lifetime.",
+		},
+	)
+
 	CommitmentsProcessedTotal = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Name: "aggregator_commitments_processed_total",

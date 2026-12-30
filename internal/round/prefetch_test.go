@@ -2,13 +2,19 @@ package round
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 
 	"github.com/unicitynetwork/aggregator-go/internal/config"
+	"github.com/unicitynetwork/aggregator-go/internal/logger"
+	"github.com/unicitynetwork/aggregator-go/internal/metrics"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
@@ -108,4 +114,47 @@ func TestPrefetchLateInsertBehindCursor(t *testing.T) {
 	require.Len(t, rm.commitmentStream, 2)
 	require.Equal(t, first.ID, (<-rm.commitmentStream).ID)
 	require.Equal(t, late.ID, (<-rm.commitmentStream).ID)
+}
+
+func TestPrefetchDeliveryExpiresOnce(t *testing.T) {
+	ctx := t.Context()
+	rm := newStatusRM(t)
+	logFile := filepath.Join(t.TempDir(), "prefetch.log")
+	log, err := logger.NewWithConfig(logger.LogConfig{FilePath: logFile, Level: "warn", Format: "text"})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, log.Close()) })
+	rm.logger = log
+	rm.commitmentStream = make(chan *models.CertificationRequest, 128)
+	row := testutil.CreateTestCertificationRequest(t, "outstanding")
+	row.ID = primitive.NewObjectID()
+	rm.commitmentQueue = &waitingQueue{rows: []*models.CertificationRequest{row}}
+	before := promtest.ToFloat64(metrics.MongoPrefetchExpirationsTotal)
+
+	rm.prefetchMongoBatch(ctx)
+	original := <-rm.commitmentStream
+	staged := rm.mongoStaged[row.ID].stagedAt
+	rm.sweepMongoDeliveries(ctx, staged.Add(4*time.Minute))
+	require.Len(t, rm.mongoStaged, 1)
+	rm.sweepMongoDeliveries(ctx, staged.Add(5*time.Minute+time.Second))
+	require.Empty(t, rm.mongoStaged)
+	rm.sweepMongoDeliveries(ctx, staged.Add(5*time.Minute+2*time.Second))
+	require.Equal(t, before+1, promtest.ToFloat64(metrics.MongoPrefetchExpirationsTotal))
+	data, err := os.ReadFile(logFile)
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(data), "MongoDB delivery eligible for retry"))
+	require.Contains(t, string(data), "level=WARN")
+
+	rm.prefetchMongoBatch(ctx)
+	require.Len(t, rm.commitmentStream, 1)
+	retry := <-rm.commitmentStream
+	require.NotSame(t, original, retry)
+	require.Equal(t, original.ID, retry.ID)
+	// A late cleanup of the first delivery cannot release the new one.
+	rm.releaseMongo(original)
+	require.Same(t, retry, rm.mongoStaged[row.ID].request)
+	rm.startStatusRound(t, 1, 1000)
+	defer rm.currentRound.Snapshot.Discard(ctx)
+	process(t, rm, original, retry)
+	require.Len(t, rm.currentRound.PendingCommitments, 1)
+	require.Len(t, rm.currentRound.PendingLeaves, 1)
 }

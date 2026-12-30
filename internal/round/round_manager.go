@@ -43,6 +43,13 @@ const (
 
 const defaultMiniBatchSize = 500 // Number of commitments to process per SMT mini-batch
 
+const mongoDeliveryLifetime = 5 * time.Minute
+
+type mongoDelivery struct {
+	request  *models.CertificationRequest
+	stagedAt time.Time
+}
+
 type pendingSweepResetter interface {
 	ResetPendingSweep()
 }
@@ -161,7 +168,8 @@ type RoundManager struct {
 	commitmentStream chan *models.CertificationRequest
 	streamMutex      sync.RWMutex
 	lastFetchedID    string
-	mongoStaged      map[primitive.ObjectID]*models.CertificationRequest
+	mongoStaged      map[primitive.ObjectID]mongoDelivery
+	nextMongoSweep   time.Time
 	mongoRevision    uint64
 	prefetchCancel   context.CancelFunc // Cancel function for running streamer/prefetcher
 	prefetchDone     chan struct{}
@@ -1187,6 +1195,7 @@ func (rm *RoundManager) commitmentPrefetcher(ctx context.Context) {
 // Mongo keeps rows unprocessed until certification. Track deliveries across
 // the stream, proof tails, precollection and proposal until their owner releases them.
 func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
+	rm.sweepMongoDeliveries(ctx, time.Now())
 	space := cap(rm.commitmentStream) - len(rm.commitmentStream)
 	if space <= 100 {
 		return
@@ -1224,13 +1233,13 @@ func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
 		return
 	}
 	if rm.mongoStaged == nil {
-		rm.mongoStaged = make(map[primitive.ObjectID]*models.CertificationRequest)
+		rm.mongoStaged = make(map[primitive.ObjectID]mongoDelivery)
 	}
 	for _, row := range rows {
 		if _, staged := rm.mongoStaged[row.ID]; !staged {
 			select {
 			case rm.commitmentStream <- row:
-				rm.mongoStaged[row.ID] = row
+				rm.mongoStaged[row.ID] = mongoDelivery{request: row, stagedAt: time.Now()}
 			case <-ctx.Done():
 				return
 			default:
@@ -1242,12 +1251,36 @@ func (rm *RoundManager) prefetchMongoBatch(ctx context.Context) {
 	}
 }
 
+// Check outstanding deliveries once a second, even while newer rows keep arriving.
+func (rm *RoundManager) sweepMongoDeliveries(ctx context.Context, now time.Time) {
+	rm.streamMutex.Lock()
+	if now.Before(rm.nextMongoSweep) {
+		rm.streamMutex.Unlock()
+		return
+	}
+	rm.nextMongoSweep = now.Add(time.Second)
+	var expired []primitive.ObjectID
+	for id, delivery := range rm.mongoStaged {
+		if now.Sub(delivery.stagedAt) > mongoDeliveryLifetime {
+			delete(rm.mongoStaged, id)
+			rm.lastFetchedID = ""
+			rm.mongoRevision++
+			expired = append(expired, id)
+		}
+	}
+	rm.streamMutex.Unlock()
+	for _, id := range expired {
+		metrics.MongoPrefetchExpirationsTotal.Inc()
+		rm.logger.WithContext(ctx).Warn("MongoDB delivery eligible for retry", "id", id.Hex(), "lifetime", mongoDeliveryLifetime)
+	}
+}
+
 func (rm *RoundManager) releaseMongo(requests ...*models.CertificationRequest) {
 	rm.streamMutex.Lock()
 	defer rm.streamMutex.Unlock()
 	for _, request := range requests {
 		// A superseded worker can finish after the row has been delivered again.
-		if rm.mongoStaged[request.ID] == request {
+		if rm.mongoStaged[request.ID].request == request {
 			delete(rm.mongoStaged, request.ID)
 			rm.mongoRevision++
 		}
