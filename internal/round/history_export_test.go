@@ -23,9 +23,7 @@ import (
 func TestHistoryExport(t *testing.T) {
 	ctx := t.Context()
 	container, err := mongotest.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
-	if err != nil {
-		t.Skipf("MongoDB unavailable: %v", err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()

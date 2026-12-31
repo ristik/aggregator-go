@@ -771,6 +771,8 @@ Use the aggregator binary against one standalone or BFT shard database. Set `MON
 history rounds.jsonl
 ```
 
+For a shard of a sharded network give the complete list of shard prefixes, e.g. `history --scheme 40,c0 rounds.jsonl`. The `history` tool is in [ristik/aggregator-circuit](https://github.com/ristik/aggregator-circuit) (`crates/history`).
+
 The export uses `aggregator-history-v2` JSON lines. `--from` and optional `--through` are inclusive. The exporter fixes the last finalized block at startup and reads only the winning proposal's records. It uses one block cursor and one leaf query at a time. Memory depends on the largest batch, independent of history length.
 
 Use a dedicated file and one writer. Repeat the command with the same file to resume, omitting `--through` to extend a partial export. The exporter compares the last complete line with MongoDB before discarding an unfinished tail and appending. A fresh suffix starts at position zero. Replay from empty requires the full history. For a local stub use `history --stub`.

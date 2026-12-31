@@ -30,6 +30,29 @@ func TestHistorySummary(t *testing.T) {
 	}
 }
 
+func TestHistoryPartialHeader(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "history")
+	require.NoError(t, err)
+	defer f.Close()
+	for cut := 1; cut < len(historyHeader); cut++ {
+		_, err := f.WriteString(historyHeader[:cut])
+		require.NoError(t, err)
+		_, err = f.Seek(0, 0)
+		require.NoError(t, err)
+		s, last, offset, err := historyPrefix(f)
+		require.NoError(t, err)
+		require.Empty(t, s)
+		require.Nil(t, last)
+		require.Zero(t, offset)
+		pos, err := f.Seek(0, 1)
+		require.NoError(t, err)
+		require.Zero(t, pos)
+		info, err := f.Stat()
+		require.NoError(t, err)
+		require.Zero(t, info.Size())
+	}
+}
+
 func TestHistoryPrefix(t *testing.T) {
 	const line = `{"position":0,"index":1,"root":"","previous":"","time":1,"certificate":"","leaves":[]}` + "\n"
 	for _, input := range []string{"foreign", "foreign\n", historyHeader + "bad\n", historyHeader + line + line} {

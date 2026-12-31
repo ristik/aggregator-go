@@ -90,11 +90,15 @@ func historyRecords(ctx context.Context, db *mongo.Database, block models.BlockB
 	if err := b.checkCertificate(); err != nil {
 		return b, fmt.Errorf("block %d: %w", index, err)
 	}
+	// The tree is insert-only, so an unchanged root means an empty batch.
+	if block.PreviousBlockHash == block.RootHash {
+		return b, nil
+	}
 	filter := bson.M{"blockNumber": block.Index, "proposalId": block.ProposalID}
 	if block.ProposalID == "" {
 		filter["proposalId"] = bson.M{"$in": bson.A{"", nil}}
 	}
-	opts := options.Find().SetSort(bson.D{{Key: "leafIndex", Value: 1}}).SetBatchSize(256).SetMaxTime(10 * time.Second).
+	opts := options.Find().SetSort(bson.D{{Key: "leafIndex", Value: 1}}).SetAllowDiskUse(true).SetBatchSize(256).SetMaxTime(10 * time.Second).
 		SetProjection(bson.M{"_id": 0, "leafIndex": 1, "stateId": 1, "certificationData.transactionHash": 1, "referenceTime": 1})
 	cursor, err := db.Collection(aggregatorRecordCollection).Find(ctx, filter, opts)
 	if err != nil {
@@ -156,8 +160,15 @@ func historyPrefix(f *os.File) (HistorySummary, []byte, int64, error) {
 	var s HistorySummary
 	reader := bufio.NewReader(f)
 	header, err := reader.ReadSlice('\n')
-	if errors.Is(err, io.EOF) && len(header) == 0 {
-		return s, nil, 0, nil
+	if errors.Is(err, io.EOF) && strings.HasPrefix(historyHeader, string(header)) {
+		if len(header) == 0 {
+			return s, nil, 0, nil
+		}
+		if err := f.Truncate(0); err != nil {
+			return s, nil, 0, err
+		}
+		_, err := f.Seek(0, io.SeekStart)
+		return s, nil, 0, err
 	}
 	if err != nil || string(header) != historyHeader {
 		return s, nil, 0, errors.New("invalid history export header")
