@@ -762,6 +762,23 @@ The service creates and manages the following MongoDB collections:
 
 All collections include proper indexes for efficient querying.
 
+### Exporting shard history
+
+Use the aggregator binary against one standalone or BFT shard database. Set `MONGODB_URI` and, if needed, `MONGODB_DATABASE` (default `aggregator`). A read-only account with `find` on `blocks` and `aggregator_records` suffices. The subcommand uses majority reads on the primary and starts no services or index builds.
+
+```sh
+./bin/aggregator export-history --from 1 --out rounds.jsonl
+history rounds.jsonl
+```
+
+The export uses `aggregator-history-v2` JSON lines. `--from` and optional `--through` are inclusive. The exporter fixes the last finalized block at startup and reads only the winning proposal's records. It uses one block cursor and one leaf query at a time. Memory depends on the largest batch, independent of history length.
+
+Use a dedicated file and one writer. Repeat the command with the same file to resume, omitting `--through` to extend a partial export. The exporter compares the last complete line with MongoDB before discarding an unfinished tail and appending. A fresh suffix starts at position zero. Replay from empty requires the full history. For a local stub use `history --stub`.
+
+Save the JSON summary alongside the file. Compare the first and last indices, previous and final roots, and block and leaf counts with the expected cut. `skipped` counts gaps between indices. Round jumps are legal, so a missing idle block needs an independent inventory. A broken root link or a gap in leaf indices stops export. Replay checks the roots and catches a missing final leaf even when the remaining indices are consecutive.
+
+Keep finalized blocks, their certificates and the matching `aggregator_records` through a verified checkpoint and independent recovery. Keep the complete history for replay from empty. Normal pruning removes superseded partition views and cached snapshots. Proposal replacement removes only abandoned records. Restart, leader change, index creation and RocksDB replay preserve finalized MongoDB history. Database resets, the `docker-run-*-clean*` targets and restores from incomplete backups can remove it. Preserve both collections together before a reset or migration.
+
 ## Performance Testing
 
 The service includes a built-in performance testing tool that generates cryptographically valid commitments:
