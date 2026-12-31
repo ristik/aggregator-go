@@ -53,16 +53,25 @@ func (n *BFTClientStub) Start(ctx context.Context) error {
 	if height != nil && height.Cmp(n.nextRoundNumber.Int) >= 0 {
 		n.nextRoundNumber = api.NewBigInt(new(big.Int).Add(height.Int, big.NewInt(1)))
 	}
-	// Fast rounds can put the stub clock ahead of wall time. Rebuilding
-	// an uncertified proposal requires a strictly later reference time.
+	// Fast rounds can put the stub clock ahead of wall time. After a restart
+	// advance past both the committed block and any uncertified proposal.
 	var earliest uint64
 	if loader, ok := n.roundManager.(DurableProposalLoader); ok {
+		if height != nil && height.Sign() > 0 {
+			block, found, err := loader.LoadDurableProposal(ctx, height, true)
+			if err != nil {
+				return fmt.Errorf("loading committed stub round %s: %w", height, err)
+			}
+			if found && block != nil && block.Finalized {
+				earliest = block.ReferenceTime + 1
+			}
+		}
 		block, found, err := loader.LoadDurableProposal(ctx, n.nextRoundNumber, false)
 		if err != nil {
 			return fmt.Errorf("loading first stub round %s: %w", n.nextRoundNumber, err)
 		}
 		if found && block != nil && len(block.UnicityCertificate) == 0 {
-			earliest = block.ReferenceTime + 1
+			earliest = max(earliest, block.ReferenceTime+1)
 		}
 	}
 
