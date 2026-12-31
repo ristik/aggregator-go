@@ -1792,6 +1792,37 @@ func TestBFTClientStubStartsAfterTheCommittedHeight(t *testing.T) {
 	}
 }
 
+func TestBFTClientStubRestartsAheadOfWallTime(t *testing.T) {
+	log, err := logger.New("warn", "text", "stdout", false)
+	require.NoError(t, err)
+	committed := uint64(time.Now().Add(time.Hour).Unix())
+	for _, tc := range []struct {
+		name     string
+		proposal *models.Block
+		want     uint64
+	}{
+		{"finalized only", nil, committed + 1},
+		{"older proposal", &models.Block{ReferenceTime: committed - 1}, committed + 1},
+		{"later proposal", &models.Block{ReferenceTime: committed + 5}, committed + 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rm := &durableByRound{
+				stubRoundManager: &stubRoundManager{committedBlock: api.NewBigIntFromUint64(7)},
+				blocks: map[uint64]*models.Block{
+					7: {Finalized: true, ReferenceTime: committed},
+				},
+			}
+			if tc.proposal != nil {
+				rm.blocks[8] = tc.proposal
+			}
+			stub := NewBFTClientStub(log, rm, api.NewBigIntFromUint64(7), 0)
+			require.NoError(t, stub.Start(t.Context()))
+			defer stub.Stop()
+			require.Equal(t, []uint64{tc.want}, rm.startedReferenceTimes)
+		})
+	}
+}
+
 func TestConsistencyProofSignedAndResent(t *testing.T) {
 	log, err := logger.New("warn", "json", "", false)
 	require.NoError(t, err)

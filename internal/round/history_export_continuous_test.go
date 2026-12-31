@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -188,11 +189,15 @@ func TestHistoryExportWhileFinalizing(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, x, y)
 	require.Greater(t, full.Last, interrupted.Index.Uint64())
+	if checker := os.Getenv("HISTORY_CHECKER"); checker != "" {
+		output, err := exec.CommandContext(ctx, checker, "--stub", filepath.Join(dir, "parts")).CombinedOutput()
+		require.NoError(t, err, string(output))
+		t.Log(string(output))
+	}
 	proposals, err := db.Collection("aggregator_records").Distinct(ctx, "proposalId", bson.M{})
 	require.NoError(t, err)
 	records, err := db.Collection("aggregator_records").CountDocuments(ctx, bson.M{})
 	require.NoError(t, err)
 	t.Logf("submitted=%d exports=%d interrupted=%s summary=%+v records_in_db=%d proposals=%d bytes=%d",
 		submitted.Load(), exports, interrupted.Index.String(), full, records, len(proposals), len(x))
-
 }
